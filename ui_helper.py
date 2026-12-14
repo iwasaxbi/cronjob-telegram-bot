@@ -12,7 +12,7 @@ from aiogram.types import (
     Message,
 )
 
-from config import LOGGER
+from config import LOGGER, MAIN_CHANNEL_URL
 from database import db
 
 log = LOGGER(__name__)
@@ -29,7 +29,7 @@ def styled_btn(
 ) -> InlineKeyboardButton:
     """
     Telegram Bot API native colored button builder.
-    style: "primary" (Blue) | "success" (Green) | "danger" (Red) | None (Neutral)
+    style: "primary" (Blue) | "danger" (Red) | None (Neutral)
     """
     kwargs = {"text": text}
     if callback_data is not None:
@@ -172,10 +172,6 @@ async def send_anchor_menu(
     user_msg_id: Optional[int] = None,
     photo: Optional[str] = None,
 ) -> Optional[Message]:
-    """
-    Sends the fresh menu immediately first, then deletes old menu + user input
-    and persists last_menu_msg_id in the background (zero empty-chat flash).
-    """
     old_menu_id = db.get_last_menu_msg_id(user_id)
 
     try:
@@ -225,13 +221,6 @@ async def edit_or_anchor_menu(
     photo: Optional[str] = None,
     media_changed: bool = False,
 ) -> None:
-    """
-    Edits the current menu in-place on button taps:
-    - If photo is set and unchanged -> fast edit_message_caption (zero flicker).
-    - If photo changed -> edit_message_media.
-    - If no photo -> edit_message_text.
-    Falls back to send_anchor_menu only if the message was deleted or type changed.
-    """
     target_id = message_id or db.get_last_menu_msg_id(user_id)
     if target_id:
         if photo:
@@ -253,21 +242,21 @@ async def edit_or_anchor_menu(
 
 
 # ============================================================
-# KEYBOARDS (UPTIME PINGER)
+# KEYBOARDS (BLUE & RED THEME)
 # ============================================================
 def kb_home(is_admin: bool = False) -> InlineKeyboardMarkup:
     rows = [
         [
             styled_btn("＋ ᴀᴅᴅ ᴍᴏɴɪᴛᴏʀ", callback_data="add_monitor", style="primary"),
-            styled_btn("◈ ᴍʏ ᴍᴏɴɪᴛᴏʀs", callback_data="my_monitors", style="success"),
+            styled_btn("◈ ᴍʏ ᴍᴏɴɪᴛᴏʀs", callback_data="my_monitors", style="primary"),
         ],
         [
             styled_btn("✦ ʜᴏᴡ ᴛᴏ ᴜsᴇ", callback_data="how_to_use", style="primary"),
-            styled_btn("◈ ᴍᴀɪɴ ᴄʜᴀɴɴᴇʟ", url="https://t.me/AxbiOfficial"),
+            styled_btn("◈ ᴍᴀɪɴ ᴄʜᴀɴɴᴇʟ", url=MAIN_CHANNEL_URL, style="primary"),
         ],
     ]
     if is_admin:
-        rows.append([styled_btn("⚙ sᴇᴛᴛɪɴɢs", callback_data="settings")])
+        rows.append([styled_btn("✦ sᴇᴛᴛɪɴɢs", callback_data="settings", style="danger")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -308,7 +297,7 @@ def kb_monitors_list(monitors: list[dict]) -> InlineKeyboardMarkup:
 def kb_monitor_control(mon_id: str, is_active: bool) -> InlineKeyboardMarkup:
     if is_active:
         toggle_btn = styled_btn(
-            "✓ ᴘɪɴɢɪɴɢ : ᴏɴ", callback_data=f"toggle:{mon_id}", style="success"
+            "✓ ᴘɪɴɢɪɴɢ : ᴏɴ", callback_data=f"toggle:{mon_id}", style="primary"
         )
     else:
         toggle_btn = styled_btn(

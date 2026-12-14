@@ -295,6 +295,30 @@ class MongoDB:
         user = await self.user_data.find_one({"_id": user_id}, {"ban": 1})
         return user.get("ban", False) if user else False
 
+    async def ban_user(self, user_id: int):
+        await self.user_data.update_one(
+            {"_id": user_id},
+            {"$set": {"ban": True}},
+            upsert=True,
+        )
+        if user_id in self._users_cache:
+            self._users_cache[user_id]["ban"] = True
+        else:
+            self._users_cache[user_id] = {
+                "ban": True,
+                "active": True,
+                "fsub_unlocked": False,
+                "last_menu_msg_id": None,
+            }
+
+    async def unban_user(self, user_id: int):
+        await self.user_data.update_one(
+            {"_id": user_id},
+            {"$set": {"ban": False}},
+        )
+        if user_id in self._users_cache:
+            self._users_cache[user_id]["ban"] = False
+
     # ============================================================
     # ANCHOR MENU (last_menu_msg_id) & FSUB LIMIT CACHE
     # ============================================================

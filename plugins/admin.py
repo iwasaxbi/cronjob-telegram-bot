@@ -1,7 +1,9 @@
+import asyncio
 import html
 from typing import Optional
 
 from aiogram import Bot, F, Router
+from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -34,7 +36,7 @@ class SettingsStates(StatesGroup):
 
 
 # ============================================================
-# INTERNAL HELPERS & KEYBOARDS
+# INTERNAL HELPERS & KEYBOARDS (BLUE & RED THEME)
 # ============================================================
 def _status_badge(val: Optional[str]) -> str:
     return "✓ sᴇᴛ" if (val and str(val).strip()) else "✗ ɴᴏᴛ sᴇᴛ"
@@ -66,7 +68,7 @@ def _kb_admins_panel() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                styled_btn("＋ ᴀᴅᴅ ᴀᴅᴍɪɴ", callback_data="admin:add_admin", style="success"),
+                styled_btn("＋ ᴀᴅᴅ ᴀᴅᴍɪɴ", callback_data="admin:add_admin", style="primary"),
                 styled_btn("✕ ʀᴇᴍᴏᴠᴇ ᴀᴅᴍɪɴ", callback_data="admin:rm_admin", style="danger"),
             ],
             [
@@ -197,6 +199,175 @@ def _build_texts_text() -> str:
         f"›› <b>ᴀʙᴏᴜᴛ :</b> <code>{_status_badge(about_msg)}</code>\n\n"
         "<i>sᴇʟᴇᴄᴛ ᴀ ᴛᴇxᴛ ʙᴇʟᴏᴡ ᴛᴏ ᴄᴜsᴛᴏᴍɪᴢᴇ ᴏʀ ʀᴇsᴇᴛ.</i>"
     )
+
+
+# ============================================================
+# /help, /users, /stats, /ban, /unban, /broadcast COMMANDS
+# ============================================================
+@router.message(Command("help"))
+async def cmd_help(message: Message):
+    user = message.from_user
+    if not user:
+        return
+
+    text = (
+        "<blockquote>✦ ᴀᴠᴀɪʟᴀʙʟᴇ ᴄᴏᴍᴍᴀɴᴅs</blockquote>\n\n"
+        "<b>▸ ᴜsᴇʀ ᴄᴏᴍᴍᴀɴᴅs</b>\n"
+        "› <code>/start</code> — Open 24/7 Uptime Pinger\n"
+        "› <code>/help</code> — Show this help menu"
+    )
+
+    if db.is_admin(user.id):
+        text += (
+            "\n\n<b>▸ ᴀᴅᴍɪɴ ᴄᴏᴍᴍᴀɴᴅs</b>\n"
+            "› <code>/admin</code> — Open Settings Panel\n"
+            "› <code>/broadcast</code> — Reply to a message to broadcast\n"
+            "› <code>/users</code> | <code>/stats</code> — Bot &amp; monitor statistics\n"
+            "› <code>/ban &lt;user_id&gt;</code> — Ban a user\n"
+            "› <code>/unban &lt;user_id&gt;</code> — Unban a user"
+        )
+
+    await message.answer(text, parse_mode="HTML")
+
+
+@router.message(Command("users", "stats"))
+async def cmd_stats(message: Message):
+    user = message.from_user
+    if not user or not db.is_admin(user.id):
+        return
+
+    users = await db.get_user_counts()
+    mons = db.get_monitor_stats()
+    up_count = max(0, mons["active"] - mons["down"])
+
+    text = (
+        "<blockquote>✦ ʙᴏᴛ &amp; ᴍᴏɴɪᴛᴏʀ sᴛᴀᴛs</blockquote>\n\n"
+        "<b>▸ ᴜsᴇʀs</b>\n"
+        f"◈ ᴛᴏᴛᴀʟ : <code>{users['total']}</code>\n"
+        f"✓ ᴀᴄᴛɪᴠᴇ : <code>{users['active']}</code>\n"
+        f"✕ ʙʟᴏᴄᴋᴇᴅ : <code>{users['inactive']}</code>\n\n"
+        "<b>▸ ᴍᴏɴɪᴛᴏʀs</b>\n"
+        f"◈ ᴛᴏᴛᴀʟ : <code>{mons['total']}</code>\n"
+        f"✓ ᴀᴄᴛɪᴠᴇ : <code>{mons['active']}</code> (ᴜᴘ: {up_count} | ᴅᴏᴡɴ: {mons['down']})\n"
+        f"✕ ᴘᴀᴜsᴇᴅ : <code>{mons['paused']}</code>"
+    )
+    await message.answer(text, parse_mode="HTML")
+
+
+@router.message(Command("ban"))
+async def cmd_ban(message: Message):
+    user = message.from_user
+    if not user or not db.is_admin(user.id):
+        return
+
+    parts = (message.text or "").split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        await message.answer(
+            "<b>›› ✕ ᴜsᴀɢᴇ :</b> <code>/ban &lt;user_id&gt;</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    target_id = int(parts[1])
+    if target_id == OWNER_ID or db.is_admin(target_id):
+        await message.answer(
+            "<b>›› ✕ ᴄᴀɴɴᴏᴛ ʙᴀɴ ᴏᴡɴᴇʀ ᴏʀ ᴀᴅᴍɪɴs.</b>",
+            parse_mode="HTML",
+        )
+        return
+
+    await db.ban_user(target_id)
+    await message.answer(
+        f"<b>›› ✓ ᴜsᴇʀ <code>{target_id}</code> ʜᴀs ʙᴇᴇɴ ʙᴀɴɴᴇᴅ.</b>",
+        parse_mode="HTML",
+    )
+
+
+@router.message(Command("unban"))
+async def cmd_unban(message: Message):
+    user = message.from_user
+    if not user or not db.is_admin(user.id):
+        return
+
+    parts = (message.text or "").split()
+    if len(parts) < 2 or not parts[1].isdigit():
+        await message.answer(
+            "<b>›› ✕ ᴜsᴀɢᴇ :</b> <code>/unban &lt;user_id&gt;</code>",
+            parse_mode="HTML",
+        )
+        return
+
+    target_id = int(parts[1])
+    await db.unban_user(target_id)
+    await message.answer(
+        f"<b>›› ✓ ᴜsᴇʀ <code>{target_id}</code> ʜᴀs ʙᴇᴇɴ ᴜɴʙᴀɴɴᴇᴅ.</b>",
+        parse_mode="HTML",
+    )
+
+
+@router.message(Command("broadcast"))
+async def cmd_broadcast(message: Message, bot: Bot):
+    user = message.from_user
+    if not user or not db.is_admin(user.id):
+        return
+
+    reply_msg = message.reply_to_message
+    if not reply_msg:
+        await message.answer(
+            "<b>›› ✕ ʀᴇᴘʟʏ ᴛᴏ ᴀɴʏ ᴍᴇssᴀɢᴇ, ᴘʜᴏᴛᴏ, ᴏʀ ᴘᴏsᴛ ᴡɪᴛʜ <code>/broadcast</code>.</b>",
+            parse_mode="HTML",
+        )
+        return
+
+    target_users = await db.active_userbase()
+    status_msg = await message.answer(
+        f"<blockquote>◈ ʙʀᴏᴀᴅᴄᴀsᴛɪɴɢ ᴛᴏ <code>{len(target_users)}</code> ᴀᴄᴛɪᴠᴇ ᴜsᴇʀs...</blockquote>",
+        parse_mode="HTML",
+    )
+
+    sent_count = 0
+    blocked_count = 0
+    failed_count = 0
+
+    for target_id in target_users:
+        try:
+            await bot.copy_message(
+                chat_id=target_id,
+                from_chat_id=reply_msg.chat.id,
+                message_id=reply_msg.message_id,
+            )
+            sent_count += 1
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(e.retry_after + 0.5)
+            try:
+                await bot.copy_message(
+                    chat_id=target_id,
+                    from_chat_id=reply_msg.chat.id,
+                    message_id=reply_msg.message_id,
+                )
+                sent_count += 1
+            except Exception:
+                failed_count += 1
+        except TelegramForbiddenError:
+            await db.mark_inactive(target_id, reason="blocked")
+            blocked_count += 1
+        except Exception as e:
+            log.warning(f"Broadcast failed for {target_id}: {e}")
+            failed_count += 1
+
+        await asyncio.sleep(0.05)
+
+    report = (
+        "<blockquote>✓ ʙʀᴏᴀᴅᴄᴀsᴛ ᴄᴏᴍᴘʟᴇᴛᴇ</blockquote>\n\n"
+        f"◈ ᴛᴏᴛᴀʟ ᴜsᴇʀs : <code>{len(target_users)}</code>\n"
+        f"✓ sᴇɴᴛ : <code>{sent_count}</code>\n"
+        f"✕ ʙʟᴏᴄᴋᴇᴅ : <code>{blocked_count}</code>\n"
+        f"✦ ꜰᴀɪʟᴇᴅ : <code>{failed_count}</code>"
+    )
+    try:
+        await status_msg.edit_text(report, parse_mode="HTML")
+    except Exception:
+        await message.answer(report, parse_mode="HTML")
 
 
 # ============================================================
