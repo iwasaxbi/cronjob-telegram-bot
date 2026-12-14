@@ -15,13 +15,17 @@ class MongoDB:
             instance.client = motor.motor_asyncio.AsyncIOMotorClient(uri)
             instance.db = instance.client[db_name]
 
-            # Collections (Uptime Pinger Only)
+            # Collections (Uptime Pinger + Dynamic FSub)
             instance.user_data = instance.db["users"]
             instance.monitors = instance.db["monitors"]
+            instance.settings_data = instance.db["settings"]
+            instance.request_sub = instance.db["request_sub"]
 
             # In-Memory RAM Caches (Minimizes MongoDB Atlas bandwidth)
             instance._users_cache: dict[int, dict] = {}
             instance._monitors_cache: dict[str, dict] = {}
+            instance._fsub_channels: dict[int, list] = {}          # {cid: [name, link, request, timer]}
+            instance._join_requests: dict[tuple[int, int], str] = {}  # {(uid, cid): "pending"|"approved"}
             instance._cache_ready: bool = False
 
             cls._instances[(uri, db_name)] = instance
@@ -34,11 +38,14 @@ class MongoDB:
         await self.monitors.create_index([("user_id", 1)])
         await self.monitors.create_index([("is_active", 1)])
         await self.monitors.create_index([("user_id", 1), ("url", 1)], unique=True)
+        await self.request_sub.create_index([("user_id", 1), ("channel_id", 1)], unique=True)
 
     async def warm_cache(self):
-        """Startup par users metadata aur saare monitors RAM me load karta hai."""
+        """Startup par users, monitors, fsub channels, aur join requests RAM me load karta hai."""
         self._users_cache.clear()
         self._monitors_cache.clear()
+        self._fsub_channels.clear()
+        self._join_requests.clear()
 
         async for user in self.user_data.find(
             {},
@@ -54,7 +61,79 @@ class MongoDB:
         async for mon in self.monitors.find({}):
             self._monitors_cache[mon["_id"]] = mon
 
+        fsub_doc = await self.settings_data.find_one({"_id": "fsub_channels"})
+        if fsub_doc and isinstance(fsub_doc.get("channels"), dict):
+            for cid_str, cdata in fsub_doc["channels"].items():
+                try:
+                    self._fsub_channels[int(cid_str)] = list(cdata)
+                except (ValueError, TypeError):
+                    continue
+
+        async for req in self.request_sub.find({}, {"user_id": 1, "channel_id": 1, "status": 1}):
+            uid = req.get("user_id")
+            cid = req.get("channel_id")
+            if uid is not None and cid is not None:
+                self._join_requests[(uid, cid)] = req.get("status", "pending")
+
         self._cache_ready = True
+
+    # ============================================================
+    # DYNAMIC FSUB CHANNELS & JOIN REQUESTS (RAM + WRITE-THROUGH)
+    # ============================================================
+    def get_fsub_channels(self) -> dict[int, list]:
+        """Returns {channel_id: [name, link, request_bool, timer_minutes]} from RAM."""
+        return self._fsub_channels
+
+    async def add_fsub_channel(self, channel_id: int, channel_data: list):
+        self._fsub_channels[channel_id] = list(channel_data)
+        payload = {str(cid): cdata for cid, cdata in self._fsub_channels.items()}
+        await self.settings_data.update_one(
+            {"_id": "fsub_channels"},
+            {"$set": {"channels": payload}},
+            upsert=True,
+        )
+
+    async def remove_fsub_channel(self, channel_id: int) -> bool:
+        if channel_id not in self._fsub_channels:
+            return False
+        self._fsub_channels.pop(channel_id, None)
+        payload = {str(cid): cdata for cid, cdata in self._fsub_channels.items()}
+        await self.settings_data.update_one(
+            {"_id": "fsub_channels"},
+            {"$set": {"channels": payload}},
+            upsert=True,
+        )
+        # Clean up cached & stored join requests for the removed channel
+        for key in [k for k in self._join_requests if k[1] == channel_id]:
+            self._join_requests.pop(key, None)
+        await self.request_sub.delete_many({"channel_id": channel_id})
+        return True
+
+    async def add_join_request(self, user_id: int, channel_id: int):
+        now = datetime.now(timezone.utc)
+        self._join_requests[(user_id, channel_id)] = "pending"
+        await self.request_sub.update_one(
+            {"user_id": user_id, "channel_id": channel_id},
+            {"$set": {"status": "pending", "submitted_at": now, "last_updated": now}},
+            upsert=True,
+        )
+
+    async def update_join_request_status(self, user_id: int, channel_id: int, status: str):
+        self._join_requests[(user_id, channel_id)] = status
+        await self.request_sub.update_one(
+            {"user_id": user_id, "channel_id": channel_id},
+            {"$set": {"status": status, "last_updated": datetime.now(timezone.utc)}},
+        )
+
+    async def remove_join_request(self, user_id: int, channel_id: int):
+        self._join_requests.pop((user_id, channel_id), None)
+        await self.request_sub.delete_one({"user_id": user_id, "channel_id": channel_id})
+
+    def get_join_request_status(self, user_id: int, channel_id: int) -> Optional[str]:
+        return self._join_requests.get((user_id, channel_id))
+
+    def has_submitted_join_request(self, user_id: int, channel_id: int) -> bool:
+        return (user_id, channel_id) in self._join_requests
 
     # ============================================================
     # USERS & SOFT-DELETE SYSTEM
