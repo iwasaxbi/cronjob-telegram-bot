@@ -1,15 +1,12 @@
 import html
 
 from aiogram import Bot, F, Router
-from aiogram.enums import ChatMemberStatus
 from aiogram.filters import CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 
 from config import (
-    FSUB_CHANNEL_ID,
-    FSUB_CHANNEL_URL,
     FSUB_MONITOR_LIMIT,
     LOGGER,
     MESSAGES,
@@ -17,11 +14,11 @@ from config import (
 )
 from database import db
 from pinger import check_single_monitor, validate_public_url
+from plugins.fsub import build_fsub_keyboard, check_user_fsub
 from ui_helper import (
     edit_or_anchor_menu,
     format_monitor_card,
     kb_cancel,
-    kb_fsub_bonus,
     kb_home,
     kb_monitor_control,
     kb_monitors_list,
@@ -50,23 +47,6 @@ def _build_home_text(user_id: int, first_name: str) -> str:
         limit=limit,
         interval=PING_INTERVAL_MINUTES,
     )
-
-
-async def _check_fsub_membership(bot: Bot, user_id: int) -> bool:
-    if not FSUB_CHANNEL_ID:
-        return False
-    try:
-        member = await bot.get_chat_member(chat_id=FSUB_CHANNEL_ID, user_id=user_id)
-        joined = member.status in (
-            ChatMemberStatus.MEMBER,
-            ChatMemberStatus.ADMINISTRATOR,
-            ChatMemberStatus.CREATOR,
-        )
-        await db.set_fsub_unlocked(user_id, joined)
-        return joined
-    except Exception as e:
-        log.warning(f"Force-Sub check failed for {user_id}: {e}")
-        return False
 
 
 # ============================================================
@@ -124,7 +104,7 @@ async def cb_home(callback: CallbackQuery, state: FSMContext, bot: Bot):
 
 
 # ============================================================
-# 2-STEP ADD MONITOR FLOW + FORCE-SUB BONUS
+# 2-STEP ADD MONITOR FLOW + DYNAMIC FORCE-SUB BONUS
 # ============================================================
 @router.callback_query(F.data == "add_monitor")
 async def cb_add_monitor(callback: CallbackQuery, state: FSMContext, bot: Bot):
@@ -133,10 +113,10 @@ async def cb_add_monitor(callback: CallbackQuery, state: FSMContext, bot: Bot):
     limit = db.get_user_limit(user_id)
 
     if active >= limit:
-        # Check if Force-Sub bonus is available to unlock more slots
-        if FSUB_CHANNEL_ID and limit < FSUB_MONITOR_LIMIT:
-            joined = await _check_fsub_membership(bot, user_id)
-            if joined:
+        # Check if dynamic Force-Sub channels are configured to unlock bonus slots
+        if db.get_fsub_channels() and limit < FSUB_MONITOR_LIMIT:
+            all_joined, unjoined = await check_user_fsub(bot, user_id)
+            if all_joined:
                 limit = db.get_user_limit(user_id)
             else:
                 await callback.answer()
@@ -150,7 +130,7 @@ async def cb_add_monitor(callback: CallbackQuery, state: FSMContext, bot: Bot):
                     user_id=user_id,
                     chat_id=callback.message.chat.id,
                     text=text,
-                    reply_markup=kb_fsub_bonus(FSUB_CHANNEL_URL),
+                    reply_markup=build_fsub_keyboard(unjoined, check_callback="verify_fsub"),
                     message_id=callback.message.message_id,
                 )
                 return
@@ -177,10 +157,25 @@ async def cb_add_monitor(callback: CallbackQuery, state: FSMContext, bot: Bot):
 @router.callback_query(F.data == "verify_fsub")
 async def cb_verify_fsub(callback: CallbackQuery, state: FSMContext, bot: Bot):
     user_id = callback.from_user.id
-    joined = await _check_fsub_membership(bot, user_id)
+    all_joined, unjoined = await check_user_fsub(bot, user_id)
 
-    if not joined:
-        await callback.answer("✕ Please join the channel first.", show_alert=True)
+    if not all_joined:
+        await callback.answer("✕ Please join all channels first.", show_alert=True)
+        active = db.count_user_monitors(user_id)
+        limit = db.get_user_limit(user_id)
+        text = MESSAGES["LIMIT_REACHED"].format(
+            active=active,
+            limit=limit,
+            fsub_limit=FSUB_MONITOR_LIMIT,
+        )
+        await edit_or_anchor_menu(
+            bot=bot,
+            user_id=user_id,
+            chat_id=callback.message.chat.id,
+            text=text,
+            reply_markup=build_fsub_keyboard(unjoined, check_callback="verify_fsub"),
+            message_id=callback.message.message_id,
+        )
         return
 
     await callback.answer("✓ Bonus unlocked!")
