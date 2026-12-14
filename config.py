@@ -24,7 +24,7 @@ WEBHOOK_PATH = os.environ.get("WEBHOOK_PATH", "/webhook").strip()
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
 
 # Channel & Links
-MAIN_CHANNEL_URL = os.environ.get("MAIN_CHANNEL_URL", "https://t.me/AxbiOfficial").strip()
+MAIN_CHANNEL_URL = os.environ.get("MAIN_CHANNEL_URL", "https://t.me/insaneavii").strip()
 
 # Force-Sub Bonus Configuration (Optional env fallback; managed dynamically via /admin)
 FSUB_CHANNEL_ID = int(os.environ.get("FSUB_CHANNEL_ID", "0"))
