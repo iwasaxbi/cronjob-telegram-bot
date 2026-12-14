@@ -1,0 +1,11 @@
+aiohttp
+dnspython
+pyrofork
+humanize
+psutil
+motor
+markdown
+asyncio
+TgCrypto
+requests
+Flask
