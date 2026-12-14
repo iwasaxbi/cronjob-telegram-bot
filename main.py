@@ -16,10 +16,18 @@ from config import (
     WEBHOOK_URL,
 )
 from database import db
-from plugins import admin, start_monitor
 from pinger import start_scheduler, stop_scheduler
+from plugins import admin, fsub, start_monitor
 
 log = LOGGER(__name__)
+
+# Explicitly request chat_member & chat_join_request for real-time Dynamic FSub
+ALLOWED_UPDATES = [
+    "message",
+    "callback_query",
+    "chat_join_request",
+    "chat_member",
+]
 
 
 # ============================================================
@@ -42,6 +50,7 @@ async def on_startup(bot: Bot) -> None:
         await bot.set_webhook(
             url=full_webhook_url,
             secret_token=WEBHOOK_SECRET or None,
+            allowed_updates=ALLOWED_UPDATES,
             drop_pending_updates=True,
         )
         log.info(f"Webhook set to {full_webhook_url}")
@@ -63,6 +72,7 @@ def build_dispatcher() -> Dispatcher:
     dp = Dispatcher(storage=MemoryStorage())
     dp.include_router(start_monitor.router)
     dp.include_router(admin.router)
+    dp.include_router(fsub.router)
     dp.startup.register(on_startup)
     dp.shutdown.register(on_shutdown)
     return dp
@@ -113,7 +123,7 @@ async def run_polling() -> None:
     log.info(f"Health server running on 0.0.0.0:{PORT} (polling mode)")
 
     try:
-        await dp.start_polling(bot)
+        await dp.start_polling(bot, allowed_updates=ALLOWED_UPDATES)
     finally:
         await runner.cleanup()
 
