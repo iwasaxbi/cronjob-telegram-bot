@@ -3,7 +3,14 @@ import motor.motor_asyncio
 from datetime import datetime, timezone
 from typing import Optional
 
-from config import DB_URI, DB_NAME, FREE_MONITOR_LIMIT, FSUB_MONITOR_LIMIT
+from config import (
+    DB_NAME,
+    DB_URI,
+    FREE_MONITOR_LIMIT,
+    FSUB_MONITOR_LIMIT,
+    OWNER_ID,
+    START_BANNER_FILE_ID,
+)
 
 
 class MongoDB:
@@ -15,7 +22,7 @@ class MongoDB:
             instance.client = motor.motor_asyncio.AsyncIOMotorClient(uri)
             instance.db = instance.client[db_name]
 
-            # Collections (Uptime Pinger + Dynamic FSub)
+            # Collections (Uptime Pinger + Dynamic Settings & FSub)
             instance.user_data = instance.db["users"]
             instance.monitors = instance.db["monitors"]
             instance.settings_data = instance.db["settings"]
@@ -24,8 +31,10 @@ class MongoDB:
             # In-Memory RAM Caches (Minimizes MongoDB Atlas bandwidth)
             instance._users_cache: dict[int, dict] = {}
             instance._monitors_cache: dict[str, dict] = {}
-            instance._fsub_channels: dict[int, list] = {}          # {cid: [name, link, request, timer]}
-            instance._join_requests: dict[tuple[int, int], str] = {}  # {(uid, cid): "pending"|"approved"}
+            instance._fsub_channels: dict[int, list] = {}
+            instance._join_requests: dict[tuple[int, int], str] = {}
+            instance._admins_cache: set[int] = {OWNER_ID} if OWNER_ID else set()
+            instance._messages_cache: dict[str, str] = {}
             instance._cache_ready: bool = False
 
             cls._instances[(uri, db_name)] = instance
@@ -41,11 +50,13 @@ class MongoDB:
         await self.request_sub.create_index([("user_id", 1), ("channel_id", 1)], unique=True)
 
     async def warm_cache(self):
-        """Startup par users, monitors, fsub channels, aur join requests RAM me load karta hai."""
+        """Startup par users, monitors, fsub, admins, aur custom texts/photos RAM me load karta hai."""
         self._users_cache.clear()
         self._monitors_cache.clear()
         self._fsub_channels.clear()
         self._join_requests.clear()
+        self._admins_cache = {OWNER_ID} if OWNER_ID else set()
+        self._messages_cache.clear()
 
         async for user in self.user_data.find(
             {},
@@ -75,7 +86,72 @@ class MongoDB:
             if uid is not None and cid is not None:
                 self._join_requests[(uid, cid)] = req.get("status", "pending")
 
+        admins_doc = await self.settings_data.find_one({"_id": "admins_list"})
+        if admins_doc and isinstance(admins_doc.get("admins"), list):
+            for aid in admins_doc["admins"]:
+                try:
+                    self._admins_cache.add(int(aid))
+                except (ValueError, TypeError):
+                    continue
+
+        msgs_doc = await self.settings_data.find_one({"_id": "messages_settings"})
+        if msgs_doc and isinstance(msgs_doc.get("messages"), dict):
+            self._messages_cache = dict(msgs_doc["messages"])
+
+        # Fallback START_PHOTO from env if DB doesn't have one yet
+        if "START_PHOTO" not in self._messages_cache and START_BANNER_FILE_ID:
+            self._messages_cache["START_PHOTO"] = START_BANNER_FILE_ID
+
         self._cache_ready = True
+
+    # ============================================================
+    # DYNAMIC ADMINS (RAM + WRITE-THROUGH)
+    # ============================================================
+    def is_admin(self, user_id: int) -> bool:
+        return user_id == OWNER_ID or user_id in self._admins_cache
+
+    def get_admins(self) -> list[int]:
+        return sorted(self._admins_cache)
+
+    async def add_admin(self, admin_id: int) -> bool:
+        if admin_id in self._admins_cache:
+            return False
+        self._admins_cache.add(admin_id)
+        await self.settings_data.update_one(
+            {"_id": "admins_list"},
+            {"$set": {"admins": sorted(self._admins_cache)}},
+            upsert=True,
+        )
+        return True
+
+    async def remove_admin(self, admin_id: int) -> bool:
+        if admin_id == OWNER_ID or admin_id not in self._admins_cache:
+            return False
+        self._admins_cache.discard(admin_id)
+        await self.settings_data.update_one(
+            {"_id": "admins_list"},
+            {"$set": {"admins": sorted(self._admins_cache)}},
+            upsert=True,
+        )
+        return True
+
+    # ============================================================
+    # DYNAMIC TEXTS & PHOTOS SETTINGS (RAM + WRITE-THROUGH)
+    # ============================================================
+    def get_message(self, key: str, default: str = "") -> str:
+        val = self._messages_cache.get(key)
+        return val if val else default
+
+    def get_all_messages(self) -> dict[str, str]:
+        return self._messages_cache
+
+    async def set_message(self, key: str, value: str):
+        self._messages_cache[key] = value
+        await self.settings_data.update_one(
+            {"_id": "messages_settings"},
+            {"$set": {"messages": self._messages_cache}},
+            upsert=True,
+        )
 
     # ============================================================
     # DYNAMIC FSUB CHANNELS & JOIN REQUESTS (RAM + WRITE-THROUGH)
@@ -103,7 +179,6 @@ class MongoDB:
             {"$set": {"channels": payload}},
             upsert=True,
         )
-        # Clean up cached & stored join requests for the removed channel
         for key in [k for k in self._join_requests if k[1] == channel_id]:
             self._join_requests.pop(key, None)
         await self.request_sub.delete_many({"channel_id": channel_id})

@@ -5,6 +5,7 @@ from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import BotCommand, BotCommandScopeChat, BotCommandScopeDefault
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 
 from config import (
@@ -38,11 +39,39 @@ async def health_handler(request: web.Request) -> web.Response:
 
 
 # ============================================================
+# STARTUP COMMANDS REGISTRATION
+# ============================================================
+async def _register_bot_commands(bot: Bot) -> None:
+    user_cmds = [
+        BotCommand(command="start", description="Open 24/7 Uptime Pinger"),
+    ]
+    admin_cmds = [
+        BotCommand(command="start", description="Open 24/7 Uptime Pinger"),
+        BotCommand(command="admin", description="Open Settings Panel"),
+    ]
+
+    try:
+        await bot.set_my_commands(user_cmds, scope=BotCommandScopeDefault())
+    except Exception as e:
+        log.warning(f"Failed to set default bot commands: {e}")
+
+    for admin_id in db.get_admins():
+        try:
+            await bot.set_my_commands(
+                admin_cmds, scope=BotCommandScopeChat(chat_id=admin_id)
+            )
+        except Exception:
+            # Admin may not have started the bot yet
+            pass
+
+
+# ============================================================
 # LIFECYCLE HOOKS
 # ============================================================
 async def on_startup(bot: Bot) -> None:
     await db.create_indexes()
     await db.warm_cache()
+    await _register_bot_commands(bot)
     start_scheduler(bot)
 
     if WEBHOOK_URL:

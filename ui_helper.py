@@ -4,7 +4,12 @@ from typing import Optional
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputMediaPhoto,
+    Message,
+)
 
 from config import LOGGER
 from database import db
@@ -59,8 +64,8 @@ async def safe_edit_text(
     reply_markup: Optional[InlineKeyboardMarkup] = None,
 ) -> bool:
     """
-    In-place edit wrapper. Returns True if edited or unchanged (MessageNotModified),
-    Returns False if message is missing/uneditable so caller can re-anchor.
+    In-place text edit wrapper. Returns True if edited or unchanged (MessageNotModified).
+    Returns False if message is missing/photo-based so caller can re-anchor.
     """
     try:
         await bot.edit_message_text(
@@ -73,19 +78,50 @@ async def safe_edit_text(
         )
         return True
     except TelegramBadRequest as e:
-        err = str(e).lower()
-        if "message is not modified" in err:
+        if "message is not modified" in str(e).lower():
             return True
         return False
     except TelegramForbiddenError:
         return False
     except Exception as e:
-        log.warning(f"Unexpected edit error ({chat_id}/{message_id}): {e}")
+        log.warning(f"Unexpected edit_text error ({chat_id}/{message_id}): {e}")
+        return False
+
+
+async def safe_edit_media(
+    bot: Bot,
+    chat_id: int,
+    message_id: int,
+    photo: str,
+    caption: str,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+) -> bool:
+    """
+    In-place photo+caption edit wrapper. Returns True if edited or unchanged.
+    Returns False if message is text-only or deleted so caller can re-anchor.
+    """
+    try:
+        media = InputMediaPhoto(media=photo, caption=caption, parse_mode="HTML")
+        await bot.edit_message_media(
+            chat_id=chat_id,
+            message_id=message_id,
+            media=media,
+            reply_markup=reply_markup,
+        )
+        return True
+    except TelegramBadRequest as e:
+        if "message is not modified" in str(e).lower():
+            return True
+        return False
+    except TelegramForbiddenError:
+        return False
+    except Exception as e:
+        log.warning(f"Unexpected edit_media error ({chat_id}/{message_id}): {e}")
         return False
 
 
 # ============================================================
-# ANCHOR MENU UX (ZERO CHAT CLUTTER)
+# ANCHOR MENU UX (ZERO CHAT CLUTTER — TEXT & PHOTO SUPPORT)
 # ============================================================
 async def send_anchor_menu(
     bot: Bot,
@@ -94,10 +130,11 @@ async def send_anchor_menu(
     text: str,
     reply_markup: Optional[InlineKeyboardMarkup] = None,
     user_msg_id: Optional[int] = None,
+    photo: Optional[str] = None,
 ) -> Optional[Message]:
     """
     Deletes user's raw input message (if any) + previous menu message,
-    sends the fresh menu at the bottom of the chat, and updates last_menu_msg_id.
+    sends the fresh menu (photo or text) at the bottom, and updates last_menu_msg_id.
     """
     if user_msg_id:
         await safe_delete_message(bot, chat_id, user_msg_id)
@@ -107,6 +144,20 @@ async def send_anchor_menu(
         await safe_delete_message(bot, chat_id, old_menu_id)
 
     try:
+        if photo:
+            try:
+                sent = await bot.send_photo(
+                    chat_id=chat_id,
+                    photo=photo,
+                    caption=text,
+                    parse_mode="HTML",
+                    reply_markup=reply_markup,
+                )
+                await db.set_last_menu_msg_id(user_id, sent.message_id)
+                return sent
+            except TelegramBadRequest as photo_err:
+                log.warning(f"Photo send failed, falling back to text: {photo_err}")
+
         sent = await bot.send_message(
             chat_id=chat_id,
             text=text,
@@ -131,34 +182,40 @@ async def edit_or_anchor_menu(
     text: str,
     reply_markup: Optional[InlineKeyboardMarkup] = None,
     message_id: Optional[int] = None,
+    photo: Optional[str] = None,
 ) -> None:
     """
-    Edits the current bottom menu in-place on button taps.
-    Falls back to send_anchor_menu if the message was deleted or cannot be edited.
+    Edits the current bottom menu in-place on button taps (supports both text and photo).
+    Falls back to send_anchor_menu if the message type changed or was deleted.
     """
     target_id = message_id or db.get_last_menu_msg_id(user_id)
     if target_id:
-        ok = await safe_edit_text(bot, chat_id, target_id, text, reply_markup)
+        if photo:
+            ok = await safe_edit_media(bot, chat_id, target_id, photo, text, reply_markup)
+        else:
+            ok = await safe_edit_text(bot, chat_id, target_id, text, reply_markup)
+
         if ok:
             if db.get_last_menu_msg_id(user_id) != target_id:
                 await db.set_last_menu_msg_id(user_id, target_id)
             return
 
-    await send_anchor_menu(bot, user_id, chat_id, text, reply_markup)
+    await send_anchor_menu(bot, user_id, chat_id, text, reply_markup, photo=photo)
 
 
 # ============================================================
 # KEYBOARDS (UPTIME PINGER ONLY)
 # ============================================================
-def kb_home() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [
-                styled_btn("＋ ᴀᴅᴅ ᴍᴏɴɪᴛᴏʀ", callback_data="add_monitor", style="primary"),
-                styled_btn("◈ ᴍʏ ᴍᴏɴɪᴛᴏʀs", callback_data="my_monitors"),
-            ]
+def kb_home(is_admin: bool = False) -> InlineKeyboardMarkup:
+    rows = [
+        [
+            styled_btn("＋ ᴀᴅᴅ ᴍᴏɴɪᴛᴏʀ", callback_data="add_monitor", style="primary"),
+            styled_btn("◈ ᴍʏ ᴍᴏɴɪᴛᴏʀs", callback_data="my_monitors"),
         ]
-    )
+    ]
+    if is_admin:
+        rows.append([styled_btn("✦ sᴇᴛᴛɪɴɢs", callback_data="settings")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def kb_cancel() -> InlineKeyboardMarkup:
@@ -209,19 +266,6 @@ def kb_monitor_control(mon_id: str, is_active: bool) -> InlineKeyboardMarkup:
             ],
         ]
     )
-
-
-def kb_fsub_bonus(channel_url: str) -> InlineKeyboardMarkup:
-    rows = []
-    if channel_url:
-        rows.append([styled_btn("◈ ᴊᴏɪɴ ᴄʜᴀɴɴᴇʟ", url=channel_url, style="primary")])
-    rows.append(
-        [
-            styled_btn("✓ ɪ ᴊᴏɪɴᴇᴅ", callback_data="verify_fsub", style="success"),
-            styled_btn("◂ ʙᴀᴄᴋ", callback_data="home"),
-        ]
-    )
-    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 # ============================================================

@@ -16,7 +16,7 @@ from aiogram.types import (
     Message,
 )
 
-from config import ADMINS, LOGGER, OWNER_ID
+from config import LOGGER
 from database import db
 from ui_helper import edit_or_anchor_menu, send_anchor_menu, styled_btn
 
@@ -38,8 +38,8 @@ class FSubStates(StatesGroup):
 # ============================================================
 # INTERNAL HELPERS & KEYBOARDS
 # ============================================================
-def _is_admin(user_id: int) -> bool:
-    return user_id == OWNER_ID or user_id in ADMINS
+def _settings_photo() -> Optional[str]:
+    return db.get_message("START_PHOTO") or None
 
 
 async def is_bot_channel_admin(bot: Bot, channel_id: int) -> tuple[bool, Optional[str]]:
@@ -69,7 +69,7 @@ def _kb_fsub_admin() -> InlineKeyboardMarkup:
                 styled_btn("✕ ʀᴇᴍᴏᴠᴇ", callback_data="fsub:rm", style="danger"),
             ],
             [
-                styled_btn("◂ ʙᴀᴄᴋ", callback_data="admin:panel"),
+                styled_btn("◂ ʙᴀᴄᴋ", callback_data="settings"),
             ],
         ]
     )
@@ -148,7 +148,6 @@ async def _check_single_channel(
         if req_status == "pending":
             return None
         if req_status == "approved":
-            # User was approved earlier but later left the channel
             await db.remove_join_request(user_id, cid)
 
     # Generate fresh timed link if timer > 0, else use stored static link
@@ -269,8 +268,8 @@ async def on_chat_member_updated(event: ChatMemberUpdated):
 @router.callback_query(F.data == "fsub:panel")
 async def cb_fsub_panel(callback: CallbackQuery, state: FSMContext, bot: Bot):
     user_id = callback.from_user.id
-    if not _is_admin(user_id):
-        await callback.answer("✕ Unauthorized.", show_alert=True)
+    if not db.is_admin(user_id):
+        await callback.answer("✗ ᴏɴʟʏ ᴀᴅᴍɪɴs ᴄᴀɴ ᴜsᴇ ᴛʜɪs!", show_alert=True)
         return
 
     await callback.answer()
@@ -282,14 +281,15 @@ async def cb_fsub_panel(callback: CallbackQuery, state: FSMContext, bot: Bot):
         text=_build_fsub_panel_text(),
         reply_markup=_kb_fsub_admin(),
         message_id=callback.message.message_id,
+        photo=_settings_photo(),
     )
 
 
 @router.callback_query(F.data == "fsub:add")
 async def cb_fsub_add(callback: CallbackQuery, state: FSMContext, bot: Bot):
     user_id = callback.from_user.id
-    if not _is_admin(user_id):
-        await callback.answer("✕ Unauthorized.", show_alert=True)
+    if not db.is_admin(user_id):
+        await callback.answer("✗ ᴏɴʟʏ ᴀᴅᴍɪɴs ᴄᴀɴ ᴜsᴇ ᴛʜɪs!", show_alert=True)
         return
 
     await callback.answer()
@@ -310,13 +310,14 @@ async def cb_fsub_add(callback: CallbackQuery, state: FSMContext, bot: Bot):
         text=prompt,
         reply_markup=_kb_fsub_cancel(),
         message_id=callback.message.message_id,
+        photo=_settings_photo(),
     )
 
 
 @router.message(FSubStates.waiting_add)
 async def msg_fsub_add(message: Message, state: FSMContext, bot: Bot):
     user_id = message.from_user.id
-    if not _is_admin(user_id):
+    if not db.is_admin(user_id):
         await state.clear()
         return
 
@@ -327,7 +328,13 @@ async def msg_fsub_add(message: Message, state: FSMContext, bot: Bot):
             "<blockquote>▸ ᴜsᴇ : <code>-1001234567890 yes 0</code></blockquote>"
         )
         await send_anchor_menu(
-            bot, user_id, message.chat.id, err, _kb_fsub_cancel(), message.message_id
+            bot,
+            user_id,
+            message.chat.id,
+            err,
+            _kb_fsub_cancel(),
+            message.message_id,
+            photo=_settings_photo(),
         )
         return
 
@@ -342,7 +349,13 @@ async def msg_fsub_add(message: Message, state: FSMContext, bot: Bot):
             "<blockquote>▸ ᴄʜᴀɴɴᴇʟ ɪᴅ ᴍᴜsᴛ ʙᴇ ᴀ ɴᴇɢᴀᴛɪᴠᴇ ɪɴᴛᴇɢᴇʀ (ᴇ.ɢ. <code>-100...</code>).</blockquote>"
         )
         await send_anchor_menu(
-            bot, user_id, message.chat.id, err, _kb_fsub_cancel(), message.message_id
+            bot,
+            user_id,
+            message.chat.id,
+            err,
+            _kb_fsub_cancel(),
+            message.message_id,
+            photo=_settings_photo(),
         )
         return
 
@@ -352,7 +365,13 @@ async def msg_fsub_add(message: Message, state: FSMContext, bot: Bot):
             "<blockquote>▸ ʀᴇᴍᴏᴠᴇ ᴛʜɪs ᴄʜᴀɴɴᴇʟ ꜰɪʀsᴛ ᴛᴏ ᴄʜᴀɴɢᴇ ɪᴛs ᴄᴏɴꜰɪɢ.</blockquote>"
         )
         await send_anchor_menu(
-            bot, user_id, message.chat.id, err, _kb_fsub_cancel(), message.message_id
+            bot,
+            user_id,
+            message.chat.id,
+            err,
+            _kb_fsub_cancel(),
+            message.message_id,
+            photo=_settings_photo(),
         )
         return
 
@@ -367,7 +386,13 @@ async def msg_fsub_add(message: Message, state: FSMContext, bot: Bot):
             "<blockquote>▸ ᴜsᴇ <code>yes</code> ᴏʀ <code>no</code>.</blockquote>"
         )
         await send_anchor_menu(
-            bot, user_id, message.chat.id, err, _kb_fsub_cancel(), message.message_id
+            bot,
+            user_id,
+            message.chat.id,
+            err,
+            _kb_fsub_cancel(),
+            message.message_id,
+            photo=_settings_photo(),
         )
         return
 
@@ -377,7 +402,13 @@ async def msg_fsub_add(message: Message, state: FSMContext, bot: Bot):
             "<blockquote>▸ ᴛɪᴍᴇʀ ᴍᴜsᴛ ʙᴇ <code>0</code> ᴏʀ ᴀ ᴘᴏsɪᴛɪᴠᴇ ɪɴᴛᴇɢᴇʀ.</blockquote>"
         )
         await send_anchor_menu(
-            bot, user_id, message.chat.id, err, _kb_fsub_cancel(), message.message_id
+            bot,
+            user_id,
+            message.chat.id,
+            err,
+            _kb_fsub_cancel(),
+            message.message_id,
+            photo=_settings_photo(),
         )
         return
     timer = int(raw_timer)
@@ -386,7 +417,13 @@ async def msg_fsub_add(message: Message, state: FSMContext, bot: Bot):
     if not ok:
         err = f"<b>›› ✕ ᴘᴇʀᴍɪssɪᴏɴ ᴇʀʀᴏʀ</b>\n\n<blockquote>▸ {reason}</blockquote>"
         await send_anchor_menu(
-            bot, user_id, message.chat.id, err, _kb_fsub_cancel(), message.message_id
+            bot,
+            user_id,
+            message.chat.id,
+            err,
+            _kb_fsub_cancel(),
+            message.message_id,
+            photo=_settings_photo(),
         )
         return
 
@@ -406,7 +443,13 @@ async def msg_fsub_add(message: Message, state: FSMContext, bot: Bot):
             f"<blockquote>▸ <code>{html.escape(str(e))}</code></blockquote>"
         )
         await send_anchor_menu(
-            bot, user_id, message.chat.id, err, _kb_fsub_cancel(), message.message_id
+            bot,
+            user_id,
+            message.chat.id,
+            err,
+            _kb_fsub_cancel(),
+            message.message_id,
+            photo=_settings_photo(),
         )
         return
 
@@ -420,14 +463,15 @@ async def msg_fsub_add(message: Message, state: FSMContext, bot: Bot):
         text=_build_fsub_panel_text(),
         reply_markup=_kb_fsub_admin(),
         user_msg_id=message.message_id,
+        photo=_settings_photo(),
     )
 
 
 @router.callback_query(F.data == "fsub:rm")
 async def cb_fsub_rm(callback: CallbackQuery, state: FSMContext, bot: Bot):
     user_id = callback.from_user.id
-    if not _is_admin(user_id):
-        await callback.answer("✕ Unauthorized.", show_alert=True)
+    if not db.is_admin(user_id):
+        await callback.answer("✗ ᴏɴʟʏ ᴀᴅᴍɪɴs ᴄᴀɴ ᴜsᴇ ᴛʜɪs!", show_alert=True)
         return
 
     if not db.get_fsub_channels():
@@ -447,13 +491,14 @@ async def cb_fsub_rm(callback: CallbackQuery, state: FSMContext, bot: Bot):
         text=prompt,
         reply_markup=_kb_fsub_cancel(),
         message_id=callback.message.message_id,
+        photo=_settings_photo(),
     )
 
 
 @router.message(FSubStates.waiting_remove)
 async def msg_fsub_rm(message: Message, state: FSMContext, bot: Bot):
     user_id = message.from_user.id
-    if not _is_admin(user_id):
+    if not db.is_admin(user_id):
         await state.clear()
         return
 
@@ -465,7 +510,13 @@ async def msg_fsub_rm(message: Message, state: FSMContext, bot: Bot):
             "<blockquote>▸ sᴇɴᴅ ᴀ ᴠᴀʟɪᴅ ɴᴇɢᴀᴛɪᴠᴇ ɪɴᴛᴇɢᴇʀ ɪᴅ.</blockquote>"
         )
         await send_anchor_menu(
-            bot, user_id, message.chat.id, err, _kb_fsub_cancel(), message.message_id
+            bot,
+            user_id,
+            message.chat.id,
+            err,
+            _kb_fsub_cancel(),
+            message.message_id,
+            photo=_settings_photo(),
         )
         return
 
@@ -476,7 +527,13 @@ async def msg_fsub_rm(message: Message, state: FSMContext, bot: Bot):
             "<blockquote>▸ ᴛʜɪs ᴄʜᴀɴɴᴇʟ ɪᴅ ɪs ɴᴏᴛ ɪɴ ᴛʜᴇ ꜰsᴜʙ ʟɪsᴛ.</blockquote>"
         )
         await send_anchor_menu(
-            bot, user_id, message.chat.id, err, _kb_fsub_cancel(), message.message_id
+            bot,
+            user_id,
+            message.chat.id,
+            err,
+            _kb_fsub_cancel(),
+            message.message_id,
+            photo=_settings_photo(),
         )
         return
 
@@ -488,4 +545,5 @@ async def msg_fsub_rm(message: Message, state: FSMContext, bot: Bot):
         text=_build_fsub_panel_text(),
         reply_markup=_kb_fsub_admin(),
         user_msg_id=message.message_id,
+        photo=_settings_photo(),
     )

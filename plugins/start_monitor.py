@@ -1,4 +1,5 @@
 import html
+from typing import Optional
 
 from aiogram import Bot, F, Router
 from aiogram.filters import CommandStart
@@ -37,15 +38,37 @@ class AddMonitorStates(StatesGroup):
 # ============================================================
 # INTERNAL HELPERS
 # ============================================================
+def _start_photo() -> Optional[str]:
+    return db.get_message("START_PHOTO") or None
+
+
+def _fsub_photo() -> Optional[str]:
+    return db.get_message("FSUB_PHOTO") or None
+
+
 def _build_home_text(user_id: int, first_name: str) -> str:
     safe_name = html.escape(first_name or "there")
     active = db.count_user_monitors(user_id)
     limit = db.get_user_limit(user_id)
-    return MESSAGES["START"].format(
-        first=safe_name,
-        active=active,
-        limit=limit,
-        interval=PING_INTERVAL_MINUTES,
+    template = db.get_message("START") or MESSAGES["START"]
+    return (
+        template.replace("{first}", safe_name)
+        .replace("{active}", str(active))
+        .replace("{limit}", str(limit))
+        .replace("{interval}", str(PING_INTERVAL_MINUTES))
+    )
+
+
+def _build_fsub_text(user_id: int, first_name: str) -> str:
+    safe_name = html.escape(first_name or "there")
+    active = db.count_user_monitors(user_id)
+    limit = db.get_user_limit(user_id)
+    template = db.get_message("FSUB") or MESSAGES["LIMIT_REACHED"]
+    return (
+        template.replace("{first}", safe_name)
+        .replace("{active}", str(active))
+        .replace("{limit}", str(limit))
+        .replace("{fsub_limit}", str(FSUB_MONITOR_LIMIT))
     )
 
 
@@ -81,8 +104,9 @@ async def cmd_start(message: Message, state: FSMContext, bot: Bot):
         user_id=user_id,
         chat_id=message.chat.id,
         text=text,
-        reply_markup=kb_home(),
+        reply_markup=kb_home(is_admin=db.is_admin(user_id)),
         user_msg_id=message.message_id,
+        photo=_start_photo(),
     )
 
 
@@ -98,8 +122,9 @@ async def cb_home(callback: CallbackQuery, state: FSMContext, bot: Bot):
         user_id=user.id,
         chat_id=callback.message.chat.id,
         text=text,
-        reply_markup=kb_home(),
+        reply_markup=kb_home(is_admin=db.is_admin(user.id)),
         message_id=callback.message.message_id,
+        photo=_start_photo(),
     )
 
 
@@ -108,23 +133,19 @@ async def cb_home(callback: CallbackQuery, state: FSMContext, bot: Bot):
 # ============================================================
 @router.callback_query(F.data == "add_monitor")
 async def cb_add_monitor(callback: CallbackQuery, state: FSMContext, bot: Bot):
-    user_id = callback.from_user.id
+    user = callback.from_user
+    user_id = user.id
     active = db.count_user_monitors(user_id)
     limit = db.get_user_limit(user_id)
 
     if active >= limit:
-        # Check if dynamic Force-Sub channels are configured to unlock bonus slots
         if db.get_fsub_channels() and limit < FSUB_MONITOR_LIMIT:
             all_joined, unjoined = await check_user_fsub(bot, user_id)
             if all_joined:
                 limit = db.get_user_limit(user_id)
             else:
                 await callback.answer()
-                text = MESSAGES["LIMIT_REACHED"].format(
-                    active=active,
-                    limit=limit,
-                    fsub_limit=FSUB_MONITOR_LIMIT,
-                )
+                text = _build_fsub_text(user_id, user.first_name or "there")
                 await edit_or_anchor_menu(
                     bot=bot,
                     user_id=user_id,
@@ -132,6 +153,7 @@ async def cb_add_monitor(callback: CallbackQuery, state: FSMContext, bot: Bot):
                     text=text,
                     reply_markup=build_fsub_keyboard(unjoined, check_callback="verify_fsub"),
                     message_id=callback.message.message_id,
+                    photo=_fsub_photo(),
                 )
                 return
 
@@ -156,18 +178,13 @@ async def cb_add_monitor(callback: CallbackQuery, state: FSMContext, bot: Bot):
 
 @router.callback_query(F.data == "verify_fsub")
 async def cb_verify_fsub(callback: CallbackQuery, state: FSMContext, bot: Bot):
-    user_id = callback.from_user.id
+    user = callback.from_user
+    user_id = user.id
     all_joined, unjoined = await check_user_fsub(bot, user_id)
 
     if not all_joined:
         await callback.answer("✕ Please join all channels first.", show_alert=True)
-        active = db.count_user_monitors(user_id)
-        limit = db.get_user_limit(user_id)
-        text = MESSAGES["LIMIT_REACHED"].format(
-            active=active,
-            limit=limit,
-            fsub_limit=FSUB_MONITOR_LIMIT,
-        )
+        text = _build_fsub_text(user_id, user.first_name or "there")
         await edit_or_anchor_menu(
             bot=bot,
             user_id=user_id,
@@ -175,6 +192,7 @@ async def cb_verify_fsub(callback: CallbackQuery, state: FSMContext, bot: Bot):
             text=text,
             reply_markup=build_fsub_keyboard(unjoined, check_callback="verify_fsub"),
             message_id=callback.message.message_id,
+            photo=_fsub_photo(),
         )
         return
 
@@ -274,8 +292,9 @@ async def msg_receive_name(message: Message, state: FSMContext, bot: Bot):
             user_id=user_id,
             chat_id=message.chat.id,
             text=text,
-            reply_markup=kb_home(),
+            reply_markup=kb_home(is_admin=db.is_admin(user_id)),
             user_msg_id=message.message_id,
+            photo=_start_photo(),
         )
         return
 
@@ -293,13 +312,12 @@ async def msg_receive_name(message: Message, state: FSMContext, bot: Bot):
             user_id=user_id,
             chat_id=message.chat.id,
             text=limit_text,
-            reply_markup=kb_home(),
+            reply_markup=kb_home(is_admin=db.is_admin(user_id)),
             user_msg_id=message.message_id,
         )
         return
 
     mon = await db.add_monitor(user_id=user_id, name=name, url=url)
-    # Run an immediate initial ping so the card displays live status & latency
     await check_single_monitor(bot, mon, send_alerts=False)
     updated_mon = db.get_monitor(mon["_id"]) or mon
 
