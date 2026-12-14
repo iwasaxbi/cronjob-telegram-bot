@@ -50,14 +50,16 @@ MESSAGES = {
     "FSUB": (
         "✦ <b>» ʜᴇʏ!!, ~ {first} 🕊🥀 ~ʏᴏᴜ ɴᴇᴇᴅ ᴛᴏ ᴊᴏɪɴ ᴛʜᴇ ᴄʜᴀɴɴᴇʟs ᴛᴏ ᴜsᴇ ᴍᴇ... ❗️</b>"
     ),
-    "HOW_TO_USE": (
-        "<blockquote>✦ ʜᴏᴡ ᴛᴏ ᴜsᴇ</blockquote>\n\n"
-        "<b>1. Add Your URL</b>\n"
-        "▸ Tap <b>＋ ᴀᴅᴅ ᴍᴏɴɪᴛᴏʀ</b>, paste your public <code>http://</code> or <code>https://</code> link, and send a short project name.\n\n"
-        "<b>2. 24/7 Auto-Ping Keep-Alive</b>\n"
-        "▸ The bot automatically pings your URL every <b>{interval} minutes</b> using lightweight HEAD requests, keeping free Render, Koyeb, and Railway services awake.\n\n"
-        "<b>3. Instant Downtime Alerts</b>\n"
-        "▸ If your server goes down or times out, you get an instant DM alert—and a recovery notice as soon as it is back online."
+   "HOW_TO_USE": (
+        "<b>›› ✦ ʜᴏᴡ ᴛᴏ ᴜsᴇ</b>\n\n"
+        "<blockquote>"
+        "<b>1. ᴀᴅᴅ ʏᴏᴜʀ ᴜʀʟ</b>\n"
+        "▸ ᴛᴀᴘ <b>＋ ᴀᴅᴅ ᴍᴏɴɪᴛᴏʀ</b>, ᴘᴀsᴛᴇ ʏᴏᴜʀ ʟɪɴᴋ &amp; ɢɪᴠᴇ ɪᴛ ᴀ ɴᴀᴍᴇ.\n\n"
+        "<b>2. 24/7 ᴀᴜᴛᴏ-ᴘɪɴɢ</b>\n"
+        "▸ ᴘɪɴɢs ᴇᴠᴇʀʏ <code>{interval}ᴍ</code> ᴛᴏ ᴋᴇᴇᴘ ʀᴇɴᴅᴇʀ, ᴋᴏʏᴇʙ &amp; ʀᴀɪʟᴡᴀʏ ᴀᴡᴀᴋᴇ.\n\n"
+        "<b>3. ɪɴsᴛᴀɴᴛ ᴀʟᴇʀᴛs</b>\n"
+        "▸ ɢᴇᴛ ɪɴsᴛᴀɴᴛ ᴅᴍ ᴀʟᴇʀᴛs ᴡʜᴇɴ ʏᴏᴜʀ ʙᴏᴛ ɢᴏᴇs ᴅᴏᴡɴ ᴏʀ ᴄᴏᴍᴇs ʙᴀᴄᴋ ᴜᴘ."
+        "</blockquote>"
     ),
     "ADD_URL_PROMPT": (
         "<b>›› ᴀᴅᴅ ᴍᴏɴɪᴛᴏʀ (1/2)</b>\n\n"
