@@ -1,0 +1,125 @@
+import asyncio
+
+from aiohttp import web
+from aiogram import Bot, Dispatcher
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
+
+from config import (
+    BOT_TOKEN,
+    LOGGER,
+    PORT,
+    WEBHOOK_PATH,
+    WEBHOOK_SECRET,
+    WEBHOOK_URL,
+)
+from database import db
+from plugins import admin, start_monitor
+from pinger import start_scheduler, stop_scheduler
+
+log = LOGGER(__name__)
+
+
+# ============================================================
+# HEALTH CHECK ENDPOINT (RENDER PORT BINDING & KEEP-ALIVE)
+# ============================================================
+async def health_handler(request: web.Request) -> web.Response:
+    return web.Response(text="OK", status=200, content_type="text/plain")
+
+
+# ============================================================
+# LIFECYCLE HOOKS
+# ============================================================
+async def on_startup(bot: Bot) -> None:
+    await db.create_indexes()
+    await db.warm_cache()
+    start_scheduler(bot)
+
+    if WEBHOOK_URL:
+        full_webhook_url = f"{WEBHOOK_URL}{WEBHOOK_PATH}"
+        await bot.set_webhook(
+            url=full_webhook_url,
+            secret_token=WEBHOOK_SECRET or None,
+            drop_pending_updates=True,
+        )
+        log.info(f"Webhook set to {full_webhook_url}")
+    else:
+        await bot.delete_webhook(drop_pending_updates=True)
+        log.info("WEBHOOK_URL not set — running in polling mode.")
+
+
+async def on_shutdown(bot: Bot) -> None:
+    await stop_scheduler()
+    await bot.session.close()
+    log.info("Bot shutdown complete.")
+
+
+# ============================================================
+# APPLICATION FACTORY & ENTRYPOINT
+# ============================================================
+def build_dispatcher() -> Dispatcher:
+    dp = Dispatcher(storage=MemoryStorage())
+    dp.include_router(start_monitor.router)
+    dp.include_router(admin.router)
+    dp.startup.register(on_startup)
+    dp.shutdown.register(on_shutdown)
+    return dp
+
+
+def _create_health_app() -> web.Application:
+    app = web.Application()
+    app.router.add_route("GET", "/", health_handler)
+    app.router.add_route("HEAD", "/", health_handler)
+    app.router.add_route("GET", "/health", health_handler)
+    app.router.add_route("HEAD", "/health", health_handler)
+    return app
+
+
+def run_webhook() -> None:
+    bot = Bot(
+        token=BOT_TOKEN,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
+    dp = build_dispatcher()
+    app = _create_health_app()
+
+    webhook_handler = SimpleRequestHandler(
+        dispatcher=dp,
+        bot=bot,
+        secret_token=WEBHOOK_SECRET or None,
+    )
+    webhook_handler.register(app, path=WEBHOOK_PATH)
+    setup_application(app, dp, bot=bot)
+
+    log.info(f"Starting webhook server on 0.0.0.0:{PORT}")
+    web.run_app(app, host="0.0.0.0", port=PORT, access_log=None)
+
+
+async def run_polling() -> None:
+    bot = Bot(
+        token=BOT_TOKEN,
+        default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+    )
+    dp = build_dispatcher()
+
+    # Background health server so Render Web Service detects open PORT in polling mode
+    app = _create_health_app()
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+    site = web.TCPSite(runner, host="0.0.0.0", port=PORT)
+    await site.start()
+    log.info(f"Health server running on 0.0.0.0:{PORT} (polling mode)")
+
+    try:
+        await dp.start_polling(bot)
+    finally:
+        await runner.cleanup()
+
+
+if __name__ == "__main__":
+    if WEBHOOK_URL:
+        run_webhook()
+    else:
+        asyncio.run(run_polling())
