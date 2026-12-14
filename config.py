@@ -23,7 +23,7 @@ WEBHOOK_URL = os.environ.get("WEBHOOK_URL", "").strip().rstrip("/")
 WEBHOOK_PATH = os.environ.get("WEBHOOK_PATH", "/webhook").strip()
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
 
-# Force-Sub Bonus Configuration (Optional)
+# Force-Sub Bonus Configuration (Optional env fallback; managed dynamically via /admin)
 FSUB_CHANNEL_ID = int(os.environ.get("FSUB_CHANNEL_ID", "0"))
 FSUB_CHANNEL_URL = os.environ.get("FSUB_CHANNEL_URL", "").strip()
 
@@ -37,22 +37,27 @@ MAX_CONSECUTIVE_FAILS = int(os.environ.get("MAX_CONSECUTIVE_FAILS", "50"))
 # Media Efficiency (Telegram file_id only — never upload from disk)
 START_BANNER_FILE_ID = os.environ.get("START_BANNER_FILE_ID", "").strip()
 
-# Messages Configuration (Monochrome Small Caps Theme)
+# Messages Configuration (Monochrome Theme)
 MESSAGES = {
     "START": (
-        "<b>›› ʜᴇʏ {first}</b>\n\n"
-        "<blockquote>"
-        "◈ <b>24/7 ᴋᴇᴇᴘ-ᴀʟɪᴠᴇ ᴜᴘᴛɪᴍᴇ ᴘɪɴɢᴇʀ</b>\n"
-        "▸ ᴀᴄᴛɪᴠᴇ ᴍᴏɴɪᴛᴏʀs : <code>{active} / {limit}</code>\n"
-        "▸ sʏsᴛᴇᴍ sᴛᴀᴛᴜs : <code>ᴏɴʟɪɴᴇ ({interval}ᴍ ɪɴᴛᴇʀᴠᴀʟ)</code>"
-        "</blockquote>\n"
-        "› ᴛᴀᴘ ʙᴇʟᴏᴡ ᴛᴏ ᴀᴅᴅ ᴏʀ ᴍᴀɴᴀɢᴇ ʏᴏᴜʀ ᴜʀʟs."
+        "<blockquote>✦ ᴡᴇʟᴄᴏᴍᴇ, {first}</blockquote>\n\n"
+        "Lightweight 24/7 Uptime Pinger bot for your web services &amp; bots. "
+        "Add any URL to auto-ping every {interval} minutes with instant downtime alerts."
+    ),
+    "HOW_TO_USE": (
+        "<blockquote>✦ ʜᴏᴡ ᴛᴏ ᴜsᴇ</blockquote>\n\n"
+        "<b>1. Add Your URL</b>\n"
+        "▸ Tap <b>＋ ᴀᴅᴅ ᴍᴏɴɪᴛᴏʀ</b>, paste your public <code>http://</code> or <code>https://</code> link, and send a short project name.\n\n"
+        "<b>2. 24/7 Auto-Ping Keep-Alive</b>\n"
+        "▸ The bot automatically pings your URL every <b>{interval} minutes</b> using lightweight HEAD requests, keeping free Render, Koyeb, and Railway services awake.\n\n"
+        "<b>3. Instant Downtime Alerts</b>\n"
+        "▸ If your server goes down or times out, you get an instant DM alert—and a recovery notice as soon as it is back online."
     ),
     "ADD_URL_PROMPT": (
         "<b>›› ᴀᴅᴅ ᴍᴏɴɪᴛᴏʀ (1/2)</b>\n\n"
         "<blockquote>"
         "◈ ᴘᴀsᴛᴇ ʏᴏᴜʀ ᴘᴜʙʟɪᴄ <code>http://</code> ᴏʀ <code>https://</code> ᴜʀʟ.\n"
-        "▸ sᴜᴘᴘᴏʀᴛs ʀᴇɴᴅᴇʀ, ᴋᴏʏᴇʙ, ʀᴀɪʟᴡᴀʏ & ᴘᴜʙʟɪᴄ ᴇɴᴅᴘᴏɪɴᴛs."
+        "▸ sᴜᴘᴘᴏʀᴛs ʀᴇɴᴅᴇʀ, ᴋᴏʏᴇʙ, ʀᴀɪʟᴡᴀʏ &amp; ᴘᴜʙʟɪᴄ ᴇɴᴅᴘᴏɪɴᴛs."
         "</blockquote>"
     ),
     "ADD_NAME_PROMPT": (
@@ -69,16 +74,17 @@ MESSAGES = {
         "› ᴊᴏɪɴ ᴏᴜʀ ᴄʜᴀɴɴᴇʟ ᴛᴏ ᴜɴʟᴏᴄᴋ <b>{fsub_limit}</b> ᴍᴏɴɪᴛᴏʀ sʟᴏᴛs."
     ),
     "ALERT_DOWN": (
-        "<b>›› ✕ ᴍᴏɴɪᴛᴏʀ ᴅᴏᴡɴ</b>\n\n"
+        "<b>›› ✕ ᴏᴏᴘs sᴇɴᴘᴀɪ! ʏᴏᴜʀ sᴇʀᴠᴇʀ ɪs ᴅᴏᴡɴ</b>\n\n"
         "<blockquote>"
         "◈ <b>{name}</b>\n"
         "▸ ᴜʀʟ : <code>{url}</code>\n"
         "▸ sᴛᴀᴛᴜs : <code>{status}</code>\n"
         "▸ ᴛɪᴍᴇ : <code>{checked_at}</code>"
-        "</blockquote>"
+        "</blockquote>\n\n"
+        "› <i>ɪ'ʟʟ ᴋᴇᴇᴘ ᴘɪɴɢɪɴɢ &amp; ᴀʟᴇʀᴛ ʏᴏᴜ ᴏɴᴄᴇ ɪᴛ's ʙᴀᴄᴋ ᴏɴʟɪɴᴇ!</i>"
     ),
     "ALERT_RECOVERY": (
-        "<b>›› ✓ ᴍᴏɴɪᴛᴏʀ ʀᴇᴄᴏᴠᴇʀᴇᴅ</b>\n\n"
+        "<b>›› ✓ ʏᴀʏ sᴇɴᴘᴀɪ! ʏᴏᴜʀ sᴇʀᴠᴇʀ ɪs ʙᴀᴄᴋ ᴏɴʟɪɴᴇ</b>\n\n"
         "<blockquote>"
         "◈ <b>{name}</b>\n"
         "▸ ᴜʀʟ : <code>{url}</code>\n"

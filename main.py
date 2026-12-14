@@ -30,6 +30,8 @@ ALLOWED_UPDATES = [
     "chat_member",
 ]
 
+STARTUP_ALIVE_MSG = "<b>›› ʜᴇʏ sᴇɴᴘᴀɪ!!</b>\n <b>ɪ'ᴍ ᴀʟɪᴠᴇ ɴᴏᴡ...</b>"
+
 
 # ============================================================
 # HEALTH CHECK ENDPOINT (RENDER PORT BINDING & KEEP-ALIVE)
@@ -39,7 +41,7 @@ async def health_handler(request: web.Request) -> web.Response:
 
 
 # ============================================================
-# STARTUP COMMANDS REGISTRATION
+# STARTUP COMMANDS & ALIVE NOTIFICATION
 # ============================================================
 async def _register_bot_commands(bot: Bot) -> None:
     user_cmds = [
@@ -61,7 +63,18 @@ async def _register_bot_commands(bot: Bot) -> None:
                 admin_cmds, scope=BotCommandScopeChat(chat_id=admin_id)
             )
         except Exception:
-            # Admin may not have started the bot yet
+            pass
+
+
+async def _notify_admins_startup(bot: Bot) -> None:
+    for admin_id in db.get_admins():
+        try:
+            await bot.send_message(
+                chat_id=admin_id,
+                text=STARTUP_ALIVE_MSG,
+                parse_mode="HTML",
+            )
+        except Exception:
             pass
 
 
@@ -86,6 +99,8 @@ async def on_startup(bot: Bot) -> None:
     else:
         await bot.delete_webhook(drop_pending_updates=True)
         log.info("WEBHOOK_URL not set — running in polling mode.")
+
+    asyncio.create_task(_notify_admins_startup(bot))
 
 
 async def on_shutdown(bot: Bot) -> None:

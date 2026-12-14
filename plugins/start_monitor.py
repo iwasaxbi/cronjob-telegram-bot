@@ -1,3 +1,4 @@
+import asyncio
 import html
 from typing import Optional
 
@@ -21,6 +22,7 @@ from ui_helper import (
     format_monitor_card,
     kb_cancel,
     kb_home,
+    kb_how_to_use,
     kb_monitor_control,
     kb_monitors_list,
     send_anchor_menu,
@@ -43,7 +45,24 @@ def _start_photo() -> Optional[str]:
 
 
 def _fsub_photo() -> Optional[str]:
-    return db.get_message("FSUB_PHOTO") or None
+    return db.get_message("FSUB_PHOTO") or _start_photo()
+
+
+def _has_distinct_fsub_photo() -> bool:
+    fsub_p = db.get_message("FSUB_PHOTO")
+    return bool(fsub_p and fsub_p != db.get_message("START_PHOTO"))
+
+
+async def _sync_user_bg(user_id: int, username: Optional[str], first_name: Optional[str]) -> None:
+    try:
+        await db.add_user(
+            user_id=user_id,
+            username=username,
+            first_name=first_name,
+        )
+        await db.mark_active(user_id)
+    except Exception as e:
+        log.warning(f"Background user sync failed for {user_id}: {e}")
 
 
 def _build_home_text(user_id: int, first_name: str) -> str:
@@ -57,6 +76,11 @@ def _build_home_text(user_id: int, first_name: str) -> str:
         .replace("{limit}", str(limit))
         .replace("{interval}", str(PING_INTERVAL_MINUTES))
     )
+
+
+def _build_how_to_use_text() -> str:
+    template = MESSAGES["HOW_TO_USE"]
+    return template.replace("{interval}", str(PING_INTERVAL_MINUTES))
 
 
 def _build_fsub_text(user_id: int, first_name: str) -> str:
@@ -73,7 +97,7 @@ def _build_fsub_text(user_id: int, first_name: str) -> str:
 
 
 # ============================================================
-# /start & HOME NAVIGATION
+# /start, HOME & HOW TO USE NAVIGATION
 # ============================================================
 @router.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext, bot: Bot):
@@ -91,12 +115,8 @@ async def cmd_start(message: Message, state: FSMContext, bot: Bot):
         )
         return
 
-    await db.add_user(
-        user_id=user_id,
-        username=user.username,
-        first_name=user.first_name,
-    )
-    await db.mark_active(user_id)
+    # Non-blocking background DB sync for instant /start response
+    asyncio.create_task(_sync_user_bg(user_id, user.username, user.first_name))
 
     text = _build_home_text(user_id, user.first_name or "there")
     await send_anchor_menu(
@@ -128,6 +148,22 @@ async def cb_home(callback: CallbackQuery, state: FSMContext, bot: Bot):
     )
 
 
+@router.callback_query(F.data == "how_to_use")
+async def cb_how_to_use(callback: CallbackQuery, state: FSMContext, bot: Bot):
+    await callback.answer()
+    await state.clear()
+
+    await edit_or_anchor_menu(
+        bot=bot,
+        user_id=callback.from_user.id,
+        chat_id=callback.message.chat.id,
+        text=_build_how_to_use_text(),
+        reply_markup=kb_how_to_use(),
+        message_id=callback.message.message_id,
+        photo=_start_photo(),
+    )
+
+
 # ============================================================
 # 2-STEP ADD MONITOR FLOW + DYNAMIC FORCE-SUB BONUS
 # ============================================================
@@ -154,6 +190,7 @@ async def cb_add_monitor(callback: CallbackQuery, state: FSMContext, bot: Bot):
                     reply_markup=build_fsub_keyboard(unjoined, check_callback="verify_fsub"),
                     message_id=callback.message.message_id,
                     photo=_fsub_photo(),
+                    media_changed=_has_distinct_fsub_photo(),
                 )
                 return
 
@@ -173,6 +210,7 @@ async def cb_add_monitor(callback: CallbackQuery, state: FSMContext, bot: Bot):
         text=MESSAGES["ADD_URL_PROMPT"],
         reply_markup=kb_cancel(),
         message_id=callback.message.message_id,
+        photo=_start_photo(),
     )
 
 
@@ -205,6 +243,8 @@ async def cb_verify_fsub(callback: CallbackQuery, state: FSMContext, bot: Bot):
         text=MESSAGES["ADD_URL_PROMPT"],
         reply_markup=kb_cancel(),
         message_id=callback.message.message_id,
+        photo=_start_photo(),
+        media_changed=_has_distinct_fsub_photo(),
     )
 
 
@@ -227,6 +267,7 @@ async def msg_receive_url(message: Message, state: FSMContext, bot: Bot):
             text=err_text,
             reply_markup=kb_cancel(),
             user_msg_id=message.message_id,
+            photo=_start_photo(),
         )
         return
 
@@ -243,6 +284,7 @@ async def msg_receive_url(message: Message, state: FSMContext, bot: Bot):
             text=dup_text,
             reply_markup=kb_cancel(),
             user_msg_id=message.message_id,
+            photo=_start_photo(),
         )
         return
 
@@ -257,6 +299,7 @@ async def msg_receive_url(message: Message, state: FSMContext, bot: Bot):
         text=prompt,
         reply_markup=kb_cancel(),
         user_msg_id=message.message_id,
+        photo=_start_photo(),
     )
 
 
@@ -278,6 +321,7 @@ async def msg_receive_name(message: Message, state: FSMContext, bot: Bot):
             text=err_text,
             reply_markup=kb_cancel(),
             user_msg_id=message.message_id,
+            photo=_start_photo(),
         )
         return
 
@@ -314,6 +358,7 @@ async def msg_receive_name(message: Message, state: FSMContext, bot: Bot):
             text=limit_text,
             reply_markup=kb_home(is_admin=db.is_admin(user_id)),
             user_msg_id=message.message_id,
+            photo=_start_photo(),
         )
         return
 
@@ -328,6 +373,7 @@ async def msg_receive_name(message: Message, state: FSMContext, bot: Bot):
         text=format_monitor_card(updated_mon),
         reply_markup=kb_monitor_control(updated_mon["_id"], updated_mon["is_active"]),
         user_msg_id=message.message_id,
+        photo=_start_photo(),
     )
 
 
@@ -360,6 +406,7 @@ async def _render_monitors_list(bot: Bot, user_id: int, chat_id: int, message_id
         text=text,
         reply_markup=kb_monitors_list(monitors),
         message_id=message_id,
+        photo=_start_photo(),
     )
 
 
@@ -395,6 +442,7 @@ async def cb_view_monitor(callback: CallbackQuery, state: FSMContext, bot: Bot):
         text=format_monitor_card(mon),
         reply_markup=kb_monitor_control(mon["_id"], mon["is_active"]),
         message_id=callback.message.message_id,
+        photo=_start_photo(),
     )
 
 
@@ -417,6 +465,7 @@ async def cb_toggle_monitor(callback: CallbackQuery, bot: Bot):
         text=format_monitor_card(mon),
         reply_markup=kb_monitor_control(mon["_id"], mon["is_active"]),
         message_id=callback.message.message_id,
+        photo=_start_photo(),
     )
 
 
@@ -440,6 +489,7 @@ async def cb_ping_now(callback: CallbackQuery, bot: Bot):
         text=format_monitor_card(updated_mon),
         reply_markup=kb_monitor_control(updated_mon["_id"], updated_mon["is_active"]),
         message_id=callback.message.message_id,
+        photo=_start_photo(),
     )
 
 

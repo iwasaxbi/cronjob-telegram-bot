@@ -1,3 +1,4 @@
+import asyncio
 import html
 from datetime import datetime
 from typing import Optional
@@ -63,10 +64,6 @@ async def safe_edit_text(
     text: str,
     reply_markup: Optional[InlineKeyboardMarkup] = None,
 ) -> bool:
-    """
-    In-place text edit wrapper. Returns True if edited or unchanged (MessageNotModified).
-    Returns False if message is missing/photo-based so caller can re-anchor.
-    """
     try:
         await bot.edit_message_text(
             chat_id=chat_id,
@@ -88,6 +85,34 @@ async def safe_edit_text(
         return False
 
 
+async def safe_edit_caption(
+    bot: Bot,
+    chat_id: int,
+    message_id: int,
+    caption: str,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+) -> bool:
+    """Fastest zero-flicker in-place edit when the banner photo stays the same."""
+    try:
+        await bot.edit_message_caption(
+            chat_id=chat_id,
+            message_id=message_id,
+            caption=caption,
+            parse_mode="HTML",
+            reply_markup=reply_markup,
+        )
+        return True
+    except TelegramBadRequest as e:
+        if "message is not modified" in str(e).lower():
+            return True
+        return False
+    except TelegramForbiddenError:
+        return False
+    except Exception as e:
+        log.warning(f"Unexpected edit_caption error ({chat_id}/{message_id}): {e}")
+        return False
+
+
 async def safe_edit_media(
     bot: Bot,
     chat_id: int,
@@ -96,10 +121,6 @@ async def safe_edit_media(
     caption: str,
     reply_markup: Optional[InlineKeyboardMarkup] = None,
 ) -> bool:
-    """
-    In-place photo+caption edit wrapper. Returns True if edited or unchanged.
-    Returns False if message is text-only or deleted so caller can re-anchor.
-    """
     try:
         media = InputMediaPhoto(media=photo, caption=caption, parse_mode="HTML")
         await bot.edit_message_media(
@@ -121,8 +142,27 @@ async def safe_edit_media(
 
 
 # ============================================================
-# ANCHOR MENU UX (ZERO CHAT CLUTTER — TEXT & PHOTO SUPPORT)
+# ANCHOR MENU UX (SEND-FIRST, BACKGROUND-DELETE — ZERO FLICKER)
 # ============================================================
+async def _cleanup_and_track_bg(
+    bot: Bot,
+    user_id: int,
+    chat_id: int,
+    new_msg_id: int,
+    old_menu_id: Optional[int],
+    user_msg_id: Optional[int],
+) -> None:
+    try:
+        await db.set_last_menu_msg_id(user_id, new_msg_id)
+    except Exception as e:
+        log.warning(f"Background set_last_menu_msg_id failed for {user_id}: {e}")
+
+    if old_menu_id and old_menu_id != new_msg_id:
+        await safe_delete_message(bot, chat_id, old_menu_id)
+    if user_msg_id:
+        await safe_delete_message(bot, chat_id, user_msg_id)
+
+
 async def send_anchor_menu(
     bot: Bot,
     user_id: int,
@@ -133,17 +173,13 @@ async def send_anchor_menu(
     photo: Optional[str] = None,
 ) -> Optional[Message]:
     """
-    Deletes user's raw input message (if any) + previous menu message,
-    sends the fresh menu (photo or text) at the bottom, and updates last_menu_msg_id.
+    Sends the fresh menu immediately first, then deletes old menu + user input
+    and persists last_menu_msg_id in the background (zero empty-chat flash).
     """
-    if user_msg_id:
-        await safe_delete_message(bot, chat_id, user_msg_id)
-
     old_menu_id = db.get_last_menu_msg_id(user_id)
-    if old_menu_id:
-        await safe_delete_message(bot, chat_id, old_menu_id)
 
     try:
+        sent: Optional[Message] = None
         if photo:
             try:
                 sent = await bot.send_photo(
@@ -153,22 +189,26 @@ async def send_anchor_menu(
                     parse_mode="HTML",
                     reply_markup=reply_markup,
                 )
-                await db.set_last_menu_msg_id(user_id, sent.message_id)
-                return sent
             except TelegramBadRequest as photo_err:
                 log.warning(f"Photo send failed, falling back to text: {photo_err}")
 
-        sent = await bot.send_message(
-            chat_id=chat_id,
-            text=text,
-            parse_mode="HTML",
-            reply_markup=reply_markup,
-            disable_web_page_preview=True,
+        if sent is None:
+            sent = await bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                parse_mode="HTML",
+                reply_markup=reply_markup,
+                disable_web_page_preview=True,
+            )
+
+        asyncio.create_task(
+            _cleanup_and_track_bg(
+                bot, user_id, chat_id, sent.message_id, old_menu_id, user_msg_id
+            )
         )
-        await db.set_last_menu_msg_id(user_id, sent.message_id)
         return sent
     except TelegramForbiddenError:
-        await db.mark_inactive(user_id, reason="blocked")
+        asyncio.create_task(db.mark_inactive(user_id, reason="blocked"))
         return None
     except Exception as e:
         log.error(f"Failed to send anchor menu to {user_id}: {e}")
@@ -183,39 +223,60 @@ async def edit_or_anchor_menu(
     reply_markup: Optional[InlineKeyboardMarkup] = None,
     message_id: Optional[int] = None,
     photo: Optional[str] = None,
+    media_changed: bool = False,
 ) -> None:
     """
-    Edits the current bottom menu in-place on button taps (supports both text and photo).
-    Falls back to send_anchor_menu if the message type changed or was deleted.
+    Edits the current menu in-place on button taps:
+    - If photo is set and unchanged -> fast edit_message_caption (zero flicker).
+    - If photo changed -> edit_message_media.
+    - If no photo -> edit_message_text.
+    Falls back to send_anchor_menu only if the message was deleted or type changed.
     """
     target_id = message_id or db.get_last_menu_msg_id(user_id)
     if target_id:
         if photo:
-            ok = await safe_edit_media(bot, chat_id, target_id, photo, text, reply_markup)
+            if media_changed:
+                ok = await safe_edit_media(bot, chat_id, target_id, photo, text, reply_markup)
+            else:
+                ok = await safe_edit_caption(bot, chat_id, target_id, text, reply_markup)
+                if not ok:
+                    ok = await safe_edit_media(bot, chat_id, target_id, photo, text, reply_markup)
         else:
             ok = await safe_edit_text(bot, chat_id, target_id, text, reply_markup)
 
         if ok:
             if db.get_last_menu_msg_id(user_id) != target_id:
-                await db.set_last_menu_msg_id(user_id, target_id)
+                asyncio.create_task(db.set_last_menu_msg_id(user_id, target_id))
             return
 
     await send_anchor_menu(bot, user_id, chat_id, text, reply_markup, photo=photo)
 
 
 # ============================================================
-# KEYBOARDS (UPTIME PINGER ONLY)
+# KEYBOARDS (UPTIME PINGER)
 # ============================================================
 def kb_home(is_admin: bool = False) -> InlineKeyboardMarkup:
     rows = [
         [
             styled_btn("＋ ᴀᴅᴅ ᴍᴏɴɪᴛᴏʀ", callback_data="add_monitor", style="primary"),
-            styled_btn("◈ ᴍʏ ᴍᴏɴɪᴛᴏʀs", callback_data="my_monitors"),
-        ]
+            styled_btn("◈ ᴍʏ ᴍᴏɴɪᴛᴏʀs", callback_data="my_monitors", style="success"),
+        ],
+        [
+            styled_btn("✦ ʜᴏᴡ ᴛᴏ ᴜsᴇ", callback_data="how_to_use", style="primary"),
+            styled_btn("◈ ᴍᴀɪɴ ᴄʜᴀɴɴᴇʟ", url="https://t.me/AxbiOfficial"),
+        ],
     ]
     if is_admin:
-        rows.append([styled_btn("✦ sᴇᴛᴛɪɴɢs", callback_data="settings")])
+        rows.append([styled_btn("⚙ sᴇᴛᴛɪɴɢs", callback_data="settings")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def kb_how_to_use() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [styled_btn("◂ ʙᴀᴄᴋ", callback_data="home")]
+        ]
+    )
 
 
 def kb_cancel() -> InlineKeyboardMarkup:
