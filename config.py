@@ -37,15 +37,18 @@ PING_INTERVAL_MINUTES = int(os.environ.get("PING_INTERVAL_MINUTES", "10"))
 PING_TIMEOUT_SECONDS = int(os.environ.get("PING_TIMEOUT_SECONDS", "15"))
 MAX_CONSECUTIVE_FAILS = int(os.environ.get("MAX_CONSECUTIVE_FAILS", "50"))
 
-# Media Efficiency (Telegram file_id only — never upload from disk)
+# Media Efficiency (Telegram file_id or URL — auto-cached to file_id on first send)
 START_BANNER_FILE_ID = os.environ.get("START_BANNER_FILE_ID", "").strip()
 
-# Messages Configuration (Monochrome Theme)
+# Messages Configuration
 MESSAGES = {
     "START": (
-        "<blockquote>✦ ᴡᴇʟᴄᴏᴍᴇ, {first}</blockquote>\n\n"
-        "Lightweight 24/7 Uptime Pinger bot for your web services &amp; bots. "
-        "Add any URL to auto-ping every {interval} minutes with instant downtime alerts."
+        "<b>↻ 24/7 ᴜᴘᴛɪᴍᴇ ᴘɪɴɢᴇʀ</b>\n\n"
+        "<blockquote>◈ ᴡᴇʟᴄᴏᴍᴇ {first}, ᴋᴇᴇᴘ ʏᴏᴜʀ ᴡᴇʙ sᴇʀᴠɪᴄᴇs &amp; ʙᴏᴛs ᴏɴʟɪɴᴇ 24/7 "
+        "ᴡɪᴛʜ ᴀᴜᴛᴏ-ᴘɪɴɢs ᴇᴠᴇʀʏ {interval}ᴍ &amp; ɪɴsᴛᴀɴᴛ ᴅᴏᴡɴᴛɪᴍᴇ ᴀʟᴇʀᴛs..</blockquote>"
+    ),
+    "FSUB": (
+        "✦ <b>» ʜᴇʏ!!, ~ {first} 🕊🥀 ~ʏᴏᴜ ɴᴇᴇᴅ ᴛᴏ ᴊᴏɪɴ ᴛʜᴇ ᴄʜᴀɴɴᴇʟs ᴛᴏ ᴜsᴇ ᴍᴇ... ❗️</b>"
     ),
     "HOW_TO_USE": (
         "<blockquote>✦ ʜᴏᴡ ᴛᴏ ᴜsᴇ</blockquote>\n\n"

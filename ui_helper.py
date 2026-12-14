@@ -1,7 +1,7 @@
 import asyncio
 import html
 from datetime import datetime
-from typing import Optional
+from typing import Coroutine, Optional
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
@@ -15,10 +15,21 @@ from aiogram.types import (
     Message,
 )
 
-from config import LOGGER, MAIN_CHANNEL_URL
+from config import LOGGER
 from database import db
 
 log = LOGGER(__name__)
+
+# Strong-reference registry to prevent GC from dropping fire-and-forget tasks
+background_tasks: set[asyncio.Task] = set()
+
+
+def spawn_bg_task(coro: Coroutine) -> asyncio.Task:
+    """Create a background task with a strong reference until completion."""
+    task = asyncio.create_task(coro)
+    background_tasks.add(task)
+    task.add_done_callback(background_tasks.discard)
+    return task
 
 
 # ============================================================
@@ -45,7 +56,7 @@ def styled_btn(
 
 
 # ============================================================
-# SAFE MESSAGE WRAPPERS
+# SAFE MESSAGE WRAPPERS (ZERO-FLICKER & CASE-INSENSITIVE GUARD)
 # ============================================================
 async def safe_delete_message(bot: Bot, chat_id: int, message_id: Optional[int]) -> bool:
     if not message_id:
@@ -78,7 +89,7 @@ async def safe_edit_text(
         )
         return True
     except TelegramBadRequest as e:
-        if "message is not modified" in str(e).lower():
+        if "not modified" in str(e).lower():
             return True
         return False
     except TelegramForbiddenError:
@@ -106,7 +117,7 @@ async def safe_edit_caption(
         )
         return True
     except TelegramBadRequest as e:
-        if "message is not modified" in str(e).lower():
+        if "not modified" in str(e).lower():
             return True
         return False
     except TelegramForbiddenError:
@@ -124,6 +135,7 @@ async def safe_edit_media(
     caption: str,
     reply_markup: Optional[InlineKeyboardMarkup] = None,
 ) -> bool:
+    """Zero-flicker in-place photo swap (FSub -> Start or Random Pool rotation)."""
     try:
         media = InputMediaPhoto(media=photo, caption=caption, parse_mode="HTML")
         await bot.edit_message_media(
@@ -134,7 +146,7 @@ async def safe_edit_media(
         )
         return True
     except TelegramBadRequest as e:
-        if "message is not modified" in str(e).lower():
+        if "not modified" in str(e).lower():
             return True
         return False
     except TelegramForbiddenError:
@@ -177,6 +189,18 @@ async def send_anchor_menu(
 ) -> Optional[Message]:
     old_menu_id = db.get_last_menu_msg_id(user_id)
 
+    # If no new user message pushed the menu up, edit the existing anchor in place
+    if user_msg_id is None and old_menu_id:
+        ok = (
+            await safe_edit_media(bot, chat_id, old_menu_id, photo, text, reply_markup)
+            if photo
+            else await safe_edit_text(bot, chat_id, old_menu_id, text, reply_markup)
+        )
+        if ok:
+            return None
+
+    # A new user message was sent (or in-place edit failed): send new menu FIRST,
+    # then clean up old menu + user message in the background.
     try:
         sent: Optional[Message] = None
         if photo:
@@ -200,14 +224,14 @@ async def send_anchor_menu(
                 disable_web_page_preview=True,
             )
 
-        asyncio.create_task(
+        spawn_bg_task(
             _cleanup_and_track_bg(
                 bot, user_id, chat_id, sent.message_id, old_menu_id, user_msg_id
             )
         )
         return sent
     except TelegramForbiddenError:
-        asyncio.create_task(db.mark_inactive(user_id, reason="blocked"))
+        spawn_bg_task(db.mark_inactive(user_id, reason="blocked"))
         return None
     except Exception as e:
         log.error(f"Failed to send anchor menu to {user_id}: {e}")
@@ -238,9 +262,10 @@ async def edit_or_anchor_menu(
 
         if ok:
             if db.get_last_menu_msg_id(user_id) != target_id:
-                asyncio.create_task(db.set_last_menu_msg_id(user_id, target_id))
+                spawn_bg_task(db.set_last_menu_msg_id(user_id, target_id))
             return
 
+    # Fallback: only delete & resend if edit genuinely failed (e.g. old msg / bad file_id)
     await send_anchor_menu(bot, user_id, chat_id, text, reply_markup, photo=photo)
 
 
@@ -248,23 +273,18 @@ async def edit_or_anchor_menu(
 # KEYBOARDS (BLUE & RED THEME)
 # ============================================================
 def kb_home(is_admin: bool = False) -> InlineKeyboardMarkup:
-    rows = []
-    if is_admin:
-        rows.append([styled_btn("⚙ sᴇᴛᴛɪɴɢs", callback_data="settings")])
-
-    rows.append(
+    rows = [
         [
             styled_btn("＋ ᴀᴅᴅ ᴍᴏɴɪᴛᴏʀ", callback_data="add_monitor", style="primary"),
             styled_btn("◈ ᴍʏ ᴍᴏɴɪᴛᴏʀs", callback_data="my_monitors", style="primary"),
-        ]
-    )
-    rows.append(
+        ],
         [
-            styled_btn("◈ ʜᴏᴡ ᴛᴏ ᴜsᴇ", callback_data="how_to_use", style="primary"),
-            styled_btn("❖ ᴍᴀɪɴ ᴄʜᴀɴɴᴇʟ", url=MAIN_CHANNEL_URL, style="primary"),
-        ]
-    )
-    rows.append([styled_btn("✕ ᴄʟᴏsᴇ ɪᴛ", callback_data="close", style="danger")])
+            styled_btn("✦ ʜᴏᴡ ᴛᴏ ᴜsᴇ", callback_data="how_to_use", style="primary"),
+            styled_btn("◈ ᴍᴀɪɴ ᴄʜᴀɴɴᴇʟ", url="https://t.me/AxbiOfficial", style="primary"),
+        ],
+    ]
+    if is_admin:
+        rows.append([styled_btn("✦ sᴇᴛᴛɪɴɢs", callback_data="settings", style="danger")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -365,6 +385,7 @@ def format_monitor_card(mon: dict) -> str:
         f"▸ ʟᴀsᴛ ᴄʜᴇᴄᴋ : <code>{checked_text}</code>"
         f"</blockquote>"
     )
+
 
 # ============================================================
 # TELEGRAM MENU COMMANDS SYNC (DELETE + SET FORCE REFRESH)

@@ -1,3 +1,4 @@
+import random
 import uuid
 import motor.motor_asyncio
 from datetime import datetime, timezone
@@ -27,6 +28,7 @@ class MongoDB:
             instance.monitors = instance.db["monitors"]
             instance.settings_data = instance.db["settings"]
             instance.request_sub = instance.db["request_sub"]
+            instance.photo_pools_col = instance.db["photo_pools"]
 
             # In-Memory RAM Caches (Minimizes MongoDB Atlas bandwidth)
             instance._users_cache: dict[int, dict] = {}
@@ -35,6 +37,12 @@ class MongoDB:
             instance._join_requests: dict[tuple[int, int], str] = {}
             instance._admins_cache: set[int] = {OWNER_ID} if OWNER_ID else set()
             instance._messages_cache: dict[str, str] = {}
+            instance._photo_pools: dict[str, list[str]] = {
+                "START": [],
+                "FSUB": [],
+                "SETTINGS": [],
+            }
+            instance._last_picked_photo: dict[str, Optional[str]] = {}
             instance._cache_ready: bool = False
 
             cls._instances[(uri, db_name)] = instance
@@ -98,9 +106,18 @@ class MongoDB:
         if msgs_doc and isinstance(msgs_doc.get("messages"), dict):
             self._messages_cache = dict(msgs_doc["messages"])
 
-        # Fallback START_PHOTO from env if DB doesn't have one yet
-        if "START_PHOTO" not in self._messages_cache and START_BANNER_FILE_ID:
-            self._messages_cache["START_PHOTO"] = START_BANNER_FILE_ID
+        # Warm Random Photos Pool cache (START, FSUB, SETTINGS)
+        self._photo_pools = {"START": [], "FSUB": [], "SETTINGS": []}
+        self._last_picked_photo.clear()
+        async for doc in self.photo_pools_col.find({}):
+            cat = str(doc.get("_id", "")).upper()
+            photos = doc.get("photos", [])
+            if cat in self._photo_pools and isinstance(photos, list):
+                self._photo_pools[cat] = [p for p in photos if isinstance(p, str) and p]
+
+        # Seed START pool from env banner if pool is still empty
+        if not self._photo_pools["START"] and START_BANNER_FILE_ID:
+            self._photo_pools["START"] = [START_BANNER_FILE_ID]
 
         self._cache_ready = True
 
@@ -150,6 +167,65 @@ class MongoDB:
         await self.settings_data.update_one(
             {"_id": "messages_settings"},
             {"$set": {"messages": self._messages_cache}},
+            upsert=True,
+        )
+
+    # ============================================================
+    # RANDOM PHOTOS POOL (RAM-CACHED + MONGODB PERSISTENT)
+    # ============================================================
+    def get_pool_photos(self, category: str) -> list[str]:
+        cat = category.upper()
+        return list(self._photo_pools.get(cat, []))
+
+    def get_pool_counts(self) -> dict[str, int]:
+        return {
+            "START": len(self._photo_pools.get("START", [])),
+            "FSUB": len(self._photo_pools.get("FSUB", [])),
+            "SETTINGS": len(self._photo_pools.get("SETTINGS", [])),
+        }
+
+    def pick_random_photo(self, category: str) -> Optional[str]:
+        """0ms RAM lookup; avoids back-to-back repeats when pool has 2+ photos."""
+        cat = category.upper()
+        pool = self._photo_pools.get(cat) or []
+
+        # Safe fallback to START pool if FSUB/SETTINGS pool is empty
+        if not pool and cat != "START":
+            pool = self._photo_pools.get("START") or []
+
+        if not pool:
+            return None
+
+        last = self._last_picked_photo.get(cat)
+        choices = [p for p in pool if p != last] if len(pool) > 1 else pool
+        chosen = random.choice(choices)
+        self._last_picked_photo[cat] = chosen
+        return chosen
+
+    async def add_pool_photo(self, category: str, file_id: str) -> int:
+        """Persist a Telegram file_id to MongoDB ($addToSet) and update RAM cache."""
+        cat = category.upper()
+        if cat not in self._photo_pools:
+            self._photo_pools[cat] = []
+
+        if file_id not in self._photo_pools[cat]:
+            self._photo_pools[cat].append(file_id)
+
+        await self.photo_pools_col.update_one(
+            {"_id": cat},
+            {"$addToSet": {"photos": file_id}},
+            upsert=True,
+        )
+        return len(self._photo_pools[cat])
+
+    async def clear_pool_photos(self, category: str) -> None:
+        """Clear all photos for a category from both RAM and MongoDB."""
+        cat = category.upper()
+        self._photo_pools[cat] = []
+        self._last_picked_photo.pop(cat, None)
+        await self.photo_pools_col.update_one(
+            {"_id": cat},
+            {"$set": {"photos": []}},
             upsert=True,
         )
 

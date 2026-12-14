@@ -1,4 +1,3 @@
-import asyncio
 import html
 from typing import Optional
 
@@ -27,6 +26,7 @@ from ui_helper import (
     kb_monitors_list,
     safe_delete_message,
     send_anchor_menu,
+    spawn_bg_task,
 )
 
 log = LOGGER(__name__)
@@ -48,16 +48,16 @@ class AddMonitorStates(StatesGroup):
 # INTERNAL HELPERS
 # ============================================================
 def _start_photo() -> Optional[str]:
-    return db.get_message("START_PHOTO") or None
+    return db.pick_random_photo("START")
 
 
 def _fsub_photo() -> Optional[str]:
-    return db.get_message("FSUB_PHOTO") or _start_photo()
+    return db.pick_random_photo("FSUB")
 
 
-def _has_distinct_fsub_photo() -> bool:
-    fsub_p = db.get_message("FSUB_PHOTO")
-    return bool(fsub_p and fsub_p != db.get_message("START_PHOTO"))
+def _should_rotate_media(category: str = "START") -> bool:
+    """Use edit_message_media when pool has 2+ photos; otherwise fastest edit_message_caption."""
+    return len(db.get_pool_photos(category)) > 1
 
 
 async def _sync_user_bg(user_id: int, username: Optional[str], first_name: Optional[str]) -> None:
@@ -113,7 +113,7 @@ async def _enforce_fsub(
     is_callback: bool = False,
 ) -> bool:
     """
-    Fast RAM-cached FSub gate (mirrors axbi-filestore).
+    Fast RAM-cached FSub gate.
     Returns True if allowed; returns False and renders FSub gate if unjoined.
     """
     if db.is_admin(user_id) or not db.get_fsub_channels():
@@ -135,7 +135,7 @@ async def _enforce_fsub(
             reply_markup=markup,
             message_id=message_id,
             photo=_fsub_photo(),
-            media_changed=_has_distinct_fsub_photo(),
+            media_changed=True,
         )
     else:
         await send_anchor_menu(
@@ -169,8 +169,8 @@ async def cmd_start(message: Message, state: FSMContext, bot: Bot):
         )
         return
 
-    # Non-blocking background DB sync for instant /start response
-    asyncio.create_task(_sync_user_bg(user_id, user.username, user.first_name))
+    # Non-blocking background DB sync (strong-referenced)
+    spawn_bg_task(_sync_user_bg(user_id, user.username, user.first_name))
 
     # Fast FSub gate for non-admin users
     allowed = await _enforce_fsub(
@@ -222,6 +222,7 @@ async def cb_home(callback: CallbackQuery, state: FSMContext, bot: Bot):
         reply_markup=kb_home(is_admin=db.is_admin(user.id)),
         message_id=callback.message.message_id,
         photo=_start_photo(),
+        media_changed=_should_rotate_media("START"),
     )
 
 
@@ -238,6 +239,7 @@ async def cb_how_to_use(callback: CallbackQuery, state: FSMContext, bot: Bot):
         reply_markup=kb_how_to_use(),
         message_id=callback.message.message_id,
         photo=_start_photo(),
+        media_changed=_should_rotate_media("START"),
     )
 
 
@@ -290,6 +292,7 @@ async def cb_add_monitor(callback: CallbackQuery, state: FSMContext, bot: Bot):
         reply_markup=kb_cancel(),
         message_id=callback.message.message_id,
         photo=_start_photo(),
+        media_changed=_should_rotate_media("START"),
     )
 
 
@@ -309,16 +312,17 @@ async def cb_verify_fsub(callback: CallbackQuery, state: FSMContext, bot: Bot):
     await callback.answer()
     await state.clear()
 
-    # Exact axbi-filestore flow: delete FSub gate & open fresh Start Menu
-    await safe_delete_message(bot, callback.message.chat.id, callback.message.message_id)
+    # Zero-flicker in-place transition: FSub photo -> Start photo via edit_message_media
     text = _build_home_text(user_id, user.first_name or "there")
-    await send_anchor_menu(
+    await edit_or_anchor_menu(
         bot=bot,
         user_id=user_id,
         chat_id=callback.message.chat.id,
         text=text,
         reply_markup=kb_home(is_admin=db.is_admin(user_id)),
+        message_id=callback.message.message_id,
         photo=_start_photo(),
+        media_changed=True,
     )
 
 
@@ -481,6 +485,7 @@ async def _render_monitors_list(bot: Bot, user_id: int, chat_id: int, message_id
         reply_markup=kb_monitors_list(monitors),
         message_id=message_id,
         photo=_start_photo(),
+        media_changed=_should_rotate_media("START"),
     )
 
 
@@ -533,6 +538,7 @@ async def cb_view_monitor(callback: CallbackQuery, state: FSMContext, bot: Bot):
         reply_markup=kb_monitor_control(mon["_id"], mon["is_active"]),
         message_id=callback.message.message_id,
         photo=_start_photo(),
+        media_changed=_should_rotate_media("START"),
     )
 
 

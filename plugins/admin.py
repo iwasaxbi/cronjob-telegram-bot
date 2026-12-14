@@ -11,7 +11,15 @@ from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
 from config import LOGGER, MESSAGES, OWNER_ID
 from database import db
-from ui_helper import edit_or_anchor_menu, send_anchor_menu, styled_btn, sync_bot_commands
+from ui_helper import (
+    edit_or_anchor_menu,
+    safe_delete_message,
+    send_anchor_menu,
+    spawn_bg_task,
+    styled_btn,
+    sync_bot_commands,
+)
+
 log = LOGGER(__name__)
 router = Router(name="admin")
 
@@ -21,16 +29,17 @@ _TEXT_LABELS = {
     "ABOUT": "ᴀʙᴏᴜᴛ ᴛᴇxᴛ",
 }
 
-_PHOTO_LABELS = {
-    "START_PHOTO": "sᴛᴀʀᴛ ɪᴍᴀɢᴇ",
-    "FSUB_PHOTO": "ꜰsᴜʙ ɪᴍᴀɢᴇ",
+_POOL_LABELS = {
+    "START": "sᴛᴀʀᴛ ᴘᴏᴏʟ",
+    "FSUB": "ꜰsᴜʙ ᴘᴏᴏʟ",
+    "SETTINGS": "sᴇᴛᴛɪɴɢs ᴘᴏᴏʟ",
 }
 
 
 class SettingsStates(StatesGroup):
     waiting_add_admin = State()
     waiting_rm_admin = State()
-    waiting_photo = State()
+    waiting_pool_photos = State()
     waiting_text = State()
 
 
@@ -42,7 +51,11 @@ def _status_badge(val: Optional[str]) -> str:
 
 
 def _settings_photo() -> Optional[str]:
-    return db.get_message("START_PHOTO") or None
+    return db.pick_random_photo("SETTINGS")
+
+
+def _should_rotate_settings() -> bool:
+    return len(db.get_pool_photos("SETTINGS")) > 1
 
 
 def _kb_settings_main() -> InlineKeyboardMarkup:
@@ -53,7 +66,7 @@ def _kb_settings_main() -> InlineKeyboardMarkup:
                 styled_btn("◈ ᴀᴅᴍɪɴs", callback_data="admin:admins", style="primary"),
             ],
             [
-                styled_btn("◈ ᴘʜᴏᴛᴏs", callback_data="admin:photos", style="primary"),
+                styled_btn("◈ ᴘʜᴏᴛᴏ ᴘᴏᴏʟs", callback_data="admin:photos", style="primary"),
                 styled_btn("◈ ᴛᴇxᴛs", callback_data="admin:texts", style="primary"),
             ],
             [
@@ -78,37 +91,31 @@ def _kb_admins_panel() -> InlineKeyboardMarkup:
 
 
 def _kb_photos_panel() -> InlineKeyboardMarkup:
-    has_start = bool(db.get_message("START_PHOTO"))
-    has_fsub = bool(db.get_message("FSUB_PHOTO"))
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                styled_btn(
-                    "↻ ᴄʜᴀɴɢᴇ sᴛᴀʀᴛ" if has_start else "＋ sᴇᴛ sᴛᴀʀᴛ",
-                    callback_data="admin:set_photo:START_PHOTO",
-                    style="primary",
-                ),
-                styled_btn(
-                    "↻ ᴄʜᴀɴɢᴇ ꜰsᴜʙ" if has_fsub else "＋ sᴇᴛ ꜰsᴜʙ",
-                    callback_data="admin:set_photo:FSUB_PHOTO",
-                    style="primary",
-                ),
+                styled_btn("＋ ᴀᴅᴅ sᴛᴀʀᴛ", callback_data="admin:pool_add:START", style="primary"),
+                styled_btn("✕ ᴄʟᴇᴀʀ sᴛᴀʀᴛ", callback_data="admin:pool_clear:START", style="danger"),
             ],
             [
-                styled_btn(
-                    "✕ ʀᴇᴍᴏᴠᴇ sᴛᴀʀᴛ",
-                    callback_data="admin:rm_photo:START_PHOTO",
-                    style="danger",
-                ),
-                styled_btn(
-                    "✕ ʀᴇᴍᴏᴠᴇ ꜰsᴜʙ",
-                    callback_data="admin:rm_photo:FSUB_PHOTO",
-                    style="danger",
-                ),
+                styled_btn("＋ ᴀᴅᴅ ꜰsᴜʙ", callback_data="admin:pool_add:FSUB", style="primary"),
+                styled_btn("✕ ᴄʟᴇᴀʀ ꜰsᴜʙ", callback_data="admin:pool_clear:FSUB", style="danger"),
+            ],
+            [
+                styled_btn("＋ ᴀᴅᴅ sᴇᴛᴛɪɴɢs", callback_data="admin:pool_add:SETTINGS", style="primary"),
+                styled_btn("✕ ᴄʟᴇᴀʀ sᴇᴛᴛɪɴɢs", callback_data="admin:pool_clear:SETTINGS", style="danger"),
             ],
             [
                 styled_btn("◂ ʙᴀᴄᴋ", callback_data="settings"),
             ],
+        ]
+    )
+
+
+def _kb_pool_upload_done() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [styled_btn("✓ ᴅᴏɴᴇ", callback_data="admin:photos", style="primary")]
         ]
     )
 
@@ -148,21 +155,19 @@ async def _build_settings_text(bot: Bot) -> str:
     timer_count = sum(1 for c in fsub_channels.values() if len(c) > 3 and c[3] > 0)
 
     admins_count = len(db.get_admins())
+    counts = db.get_pool_counts()
 
     start_msg = db.get_message("START") or MESSAGES.get("START")
-    start_img = db.get_message("START_PHOTO")
     fsub_msg = db.get_message("FSUB") or MESSAGES.get("LIMIT_REACHED")
-    fsub_img = db.get_message("FSUB_PHOTO")
     about_msg = db.get_message("ABOUT")
 
     return (
         f"<blockquote>✦ sᴇᴛᴛɪɴɢs ᴏꜰ {html.escape(bot_username)}</blockquote>\n\n"
         f"›› <b>ꜰsᴜʙ ᴄʜᴀɴɴᴇʟs :</b> <code>{total_fsub}</code> (ʀᴇǫᴜᴇsᴛ: {req_count}, ᴛɪᴍᴇʀ: {timer_count})\n"
         f"›› <b>ᴀᴅᴍɪɴs :</b> <code>{admins_count}</code>\n"
+        f"›› <b>ᴘʜᴏᴛᴏ ᴘᴏᴏʟs :</b> <code>sᴛᴀʀᴛ: {counts['START']} | ꜰsᴜʙ: {counts['FSUB']} | sᴇᴛᴛɪɴɢs: {counts['SETTINGS']}</code>\n"
         f"›› <b>sᴛᴀʀᴛ ᴍᴇssᴀɢᴇ :</b> <code>{_status_badge(start_msg)}</code>\n"
-        f"›› <b>sᴛᴀʀᴛ ɪᴍᴀɢᴇ :</b> <code>{_status_badge(start_img)}</code>\n"
         f"›› <b>ꜰsᴜʙ ᴍᴇssᴀɢᴇ :</b> <code>{_status_badge(fsub_msg)}</code>\n"
-        f"›› <b>ꜰsᴜʙ ɪᴍᴀɢᴇ :</b> <code>{_status_badge(fsub_img)}</code>\n"
         f"›› <b>ᴀʙᴏᴜᴛ ᴍᴇssᴀɢᴇ :</b> <code>{_status_badge(about_msg)}</code>"
     )
 
@@ -177,13 +182,13 @@ def _build_admins_text() -> str:
 
 
 def _build_photos_text() -> str:
-    start_img = db.get_message("START_PHOTO")
-    fsub_img = db.get_message("FSUB_PHOTO")
+    counts = db.get_pool_counts()
     return (
-        "<blockquote>✦ ᴘʜᴏᴛᴏs sᴇᴛᴛɪɴɢs</blockquote>\n\n"
-        f"›› <b>sᴛᴀʀᴛ ɪᴍᴀɢᴇ :</b> <code>{_status_badge(start_img)}</code>\n"
-        f"›› <b>ꜰsᴜʙ ɪᴍᴀɢᴇ :</b> <code>{_status_badge(fsub_img)}</code>\n\n"
-        "<i>sᴇɴᴅ ᴀ ᴛᴇʟᴇɢʀᴀᴍ ᴘʜᴏᴛᴏ ᴏʀ ɪᴍᴀɢᴇ ᴜʀʟ ᴛᴏ ᴜᴘᴅᴀᴛᴇ.</i>"
+        "<blockquote>✦ ʀᴀɴᴅᴏᴍ ᴘʜᴏᴛᴏs ᴘᴏᴏʟ</blockquote>\n\n"
+        f"›› <b>sᴛᴀʀᴛ :</b> <code>{counts['START']}</code>  |  "
+        f"<b>ꜰsᴜʙ :</b> <code>{counts['FSUB']}</code>  |  "
+        f"<b>sᴇᴛᴛɪɴɢs :</b> <code>{counts['SETTINGS']}</code>\n\n"
+        "<i>ᴛᴀᴘ <b>＋ ᴀᴅᴅ</b> ᴛᴏ ᴜᴘʟᴏᴀᴅ ᴍᴜʟᴛɪᴘʟᴇ ᴘʜᴏᴛᴏs ɪɴ ᴀ ʀᴏᴡ, ᴏʀ <b>✕ ᴄʟᴇᴀʀ</b> ᴛᴏ ʀᴇsᴇᴛ ᴀ ᴘᴏᴏʟ.</i>"
     )
 
 
@@ -201,7 +206,7 @@ def _build_texts_text() -> str:
 
 
 # ============================================================
-# /help, /users, /stats, /ban, /unban, /broadcast COMMANDS
+# /help, /users, /stats, /setcmds, /ban, /unban, /broadcast
 # ============================================================
 @router.message(Command("help"))
 async def cmd_help(message: Message):
@@ -223,13 +228,12 @@ async def cmd_help(message: Message):
             "› <code>/broadcast</code> — Reply to a message to broadcast\n"
             "› <code>/users</code> | <code>/stats</code> — Bot &amp; monitor statistics\n"
             "› <code>/ban &lt;user_id&gt;</code> — Ban a user\n"
-            "› <code>/unban &lt;user_id&gt;</code> — Unban a user"
+            "› <code>/unban &lt;user_id&gt;</code> — Unban a user\n"
+            "› <code>/setcmds</code> — Force refresh menu commands"
         )
 
     await message.answer(text, parse_mode="HTML")
 
-
-@router.message(Command("users", "stats"))
 
 @router.message(Command("setcmds"))
 async def cmd_setcmds(message: Message, bot: Bot):
@@ -247,6 +251,9 @@ async def cmd_setcmds(message: Message, bot: Bot):
         "<i>ɪꜰ ᴛʜᴇ ᴍᴇɴᴜ sᴛɪʟʟ sʜᴏᴡs ᴏʟᴅ ᴄᴏᴍᴍᴀɴᴅs, ʀᴇsᴛᴀʀᴛ ᴛʜᴇ ᴛᴇʟᴇɢʀᴀᴍ ᴀᴘᴘ ᴏɴᴄᴇ.</i>",
         parse_mode="HTML",
     )
+
+
+@router.message(Command("users", "stats"))
 async def cmd_stats(message: Message):
     user = message.from_user
     if not user or not db.is_admin(user.id):
@@ -426,6 +433,7 @@ async def cb_settings_panel(callback: CallbackQuery, state: FSMContext, bot: Bot
         reply_markup=_kb_settings_main(),
         message_id=callback.message.message_id,
         photo=_settings_photo(),
+        media_changed=_should_rotate_settings(),
     )
 
 
@@ -557,7 +565,7 @@ async def msg_rm_admin(message: Message, state: FSMContext, bot: Bot):
 
 
 # ============================================================
-# DYNAMIC PHOTOS MANAGEMENT
+# RANDOM PHOTOS POOL MANAGEMENT (BATCH UPLOAD + CLEAR)
 # ============================================================
 @router.callback_query(F.data == "admin:photos")
 async def cb_photos_panel(callback: CallbackQuery, state: FSMContext, bot: Bot):
@@ -576,50 +584,54 @@ async def cb_photos_panel(callback: CallbackQuery, state: FSMContext, bot: Bot):
         reply_markup=_kb_photos_panel(),
         message_id=callback.message.message_id,
         photo=_settings_photo(),
+        media_changed=_should_rotate_settings(),
     )
 
 
-@router.callback_query(F.data.startswith("admin:set_photo:"))
-async def cb_set_photo(callback: CallbackQuery, state: FSMContext, bot: Bot):
+@router.callback_query(F.data.startswith("admin:pool_add:"))
+async def cb_pool_add(callback: CallbackQuery, state: FSMContext, bot: Bot):
     user_id = callback.from_user.id
     if not db.is_admin(user_id):
         await callback.answer("✗ ᴏɴʟʏ ᴀᴅᴍɪɴs ᴄᴀɴ ᴜsᴇ ᴛʜɪs!", show_alert=True)
         return
 
-    key = callback.data.split(":")[-1]
-    if key not in _PHOTO_LABELS:
-        await callback.answer("✗ Invalid photo key.", show_alert=True)
+    cat = callback.data.split(":")[-1].upper()
+    if cat not in _POOL_LABELS:
+        await callback.answer("✗ Invalid pool category.", show_alert=True)
         return
 
     await callback.answer()
-    await state.set_state(SettingsStates.waiting_photo)
-    await state.update_data(photo_key=key)
+    await state.set_state(SettingsStates.waiting_pool_photos)
+    await state.update_data(pool_cat=cat, added_session=0)
 
+    total = len(db.get_pool_photos(cat))
     prompt = (
-        f"<blockquote>✦ sᴇᴛ {_PHOTO_LABELS[key]}</blockquote>\n\n"
-        "▸ sᴇɴᴅ ᴀ ᴘʜᴏᴛᴏ ᴅɪʀᴇᴄᴛʟʏ ᴏʀ ᴀɴ <code>http://</code> / <code>https://</code> ɪᴍᴀɢᴇ ᴜʀʟ."
+        f"<blockquote>＋ ᴀᴅᴅ ᴛᴏ {_POOL_LABELS[cat]}</blockquote>\n\n"
+        f"›› <b>ᴄᴜʀʀᴇɴᴛ ᴄᴏᴜɴᴛ :</b> <code>{total}</code>\n\n"
+        "▸ sᴇɴᴅ ᴏɴᴇ ᴏʀ ᴍᴏʀᴇ ᴘʜᴏᴛᴏs (ᴏʀ ɪᴍᴀɢᴇ ᴜʀʟs) ɪɴ ᴀ ʀᴏᴡ.\n"
+        "› ᴛᴀᴘ <b>✓ ᴅᴏɴᴇ</b> ᴡʜᴇɴ ꜰɪɴɪsʜᴇᴅ."
     )
     await edit_or_anchor_menu(
         bot=bot,
         user_id=user_id,
         chat_id=callback.message.chat.id,
         text=prompt,
-        reply_markup=_kb_cancel("admin:photos"),
+        reply_markup=_kb_pool_upload_done(),
         message_id=callback.message.message_id,
         photo=_settings_photo(),
     )
 
 
-@router.message(SettingsStates.waiting_photo)
-async def msg_receive_photo(message: Message, state: FSMContext, bot: Bot):
+@router.message(SettingsStates.waiting_pool_photos)
+async def msg_receive_pool_photo(message: Message, state: FSMContext, bot: Bot):
     user_id = message.from_user.id
     if not db.is_admin(user_id):
         await state.clear()
         return
 
     data = await state.get_data()
-    key = data.get("photo_key")
-    if key not in _PHOTO_LABELS:
+    cat = data.get("pool_cat")
+    if cat not in _POOL_LABELS:
         await state.clear()
         return
 
@@ -628,50 +640,47 @@ async def msg_receive_photo(message: Message, state: FSMContext, bot: Bot):
         new_val = message.photo[-1].file_id
     elif message.text and message.text.strip().startswith(("http://", "https://")):
         new_val = message.text.strip()
-    else:
-        err = (
-            "<blockquote>✕ ɪɴᴠᴀʟɪᴅ ɪᴍᴀɢᴇ</blockquote>\n\n"
-            "▸ sᴇɴᴅ ᴀ ᴛᴇʟᴇɢʀᴀᴍ ᴘʜᴏᴛᴏ ᴏʀ ᴠᴀʟɪᴅ <code>http/https</code> ᴜʀʟ."
-        )
-        await send_anchor_menu(
-            bot=bot,
-            user_id=user_id,
-            chat_id=message.chat.id,
-            text=err,
-            reply_markup=_kb_cancel("admin:photos"),
-            user_msg_id=message.message_id,
-            photo=_settings_photo(),
-        )
+
+    # Clean up admin's uploaded photo/text message in background
+    spawn_bg_task(safe_delete_message(bot, message.chat.id, message.message_id))
+
+    if not new_val:
         return
 
-    await db.set_message(key, new_val)
-    await state.clear()
+    total = await db.add_pool_photo(cat, new_val)
+    added_session = int(data.get("added_session", 0)) + 1
+    await state.update_data(added_session=added_session)
 
-    await send_anchor_menu(
+    status_text = (
+        f"<blockquote>＋ ᴀᴅᴅ ᴛᴏ {_POOL_LABELS[cat]}</blockquote>\n\n"
+        f"✓ ᴀᴅᴅᴇᴅ <code>+{added_session}</code> ᴛʜɪs sᴇssɪᴏɴ\n"
+        f"›› <b>ᴛᴏᴛᴀʟ ɪɴ ᴘᴏᴏʟ :</b> <code>{total}</code>\n\n"
+        "▸ sᴇɴᴅ ᴍᴏʀᴇ ᴘʜᴏᴛᴏs ᴏʀ ᴛᴀᴘ <b>✓ ᴅᴏɴᴇ</b>."
+    )
+    await edit_or_anchor_menu(
         bot=bot,
         user_id=user_id,
         chat_id=message.chat.id,
-        text=f"✓ {_PHOTO_LABELS[key]} ᴜᴘᴅᴀᴛᴇᴅ.\n\n" + _build_photos_text(),
-        reply_markup=_kb_photos_panel(),
-        user_msg_id=message.message_id,
+        text=status_text,
+        reply_markup=_kb_pool_upload_done(),
         photo=_settings_photo(),
     )
 
 
-@router.callback_query(F.data.startswith("admin:rm_photo:"))
-async def cb_rm_photo(callback: CallbackQuery, bot: Bot):
+@router.callback_query(F.data.startswith("admin:pool_clear:"))
+async def cb_pool_clear(callback: CallbackQuery, bot: Bot):
     user_id = callback.from_user.id
     if not db.is_admin(user_id):
         await callback.answer("✗ ᴏɴʟʏ ᴀᴅᴍɪɴs ᴄᴀɴ ᴜsᴇ ᴛʜɪs!", show_alert=True)
         return
 
-    key = callback.data.split(":")[-1]
-    if key not in _PHOTO_LABELS:
-        await callback.answer("✗ Invalid photo key.", show_alert=True)
+    cat = callback.data.split(":")[-1].upper()
+    if cat not in _POOL_LABELS:
+        await callback.answer("✗ Invalid pool category.", show_alert=True)
         return
 
-    await db.set_message(key, "")
-    await callback.answer("✓ Photo removed.")
+    await db.clear_pool_photos(cat)
+    await callback.answer(f"✓ {cat} pool cleared.")
     await edit_or_anchor_menu(
         bot=bot,
         user_id=user_id,
@@ -680,6 +689,7 @@ async def cb_rm_photo(callback: CallbackQuery, bot: Bot):
         reply_markup=_kb_photos_panel(),
         message_id=callback.message.message_id,
         photo=_settings_photo(),
+        media_changed=True,
     )
 
 

@@ -19,7 +19,7 @@ from aiogram.types import (
 
 from config import LOGGER, OWNER_ID
 from database import db
-from ui_helper import edit_or_anchor_menu, send_anchor_menu, styled_btn
+from ui_helper import edit_or_anchor_menu, send_anchor_menu, spawn_bg_task, styled_btn
 
 log = LOGGER(__name__)
 router = Router(name="fsub")
@@ -39,13 +39,7 @@ _FORBIDDEN_ALERT_TS: dict[int, float] = {}
 _FORBIDDEN_COOLDOWN_SEC = 1800  # 30 minutes
 
 DEFAULT_FSUB_MSG = (
-    "<blockquote>✦ ᴡᴀɪᴛ ᴀ ᴍᴏᴍᴇɴᴛ, {first}~</blockquote>\n\n"
-    "ʏᴏᴜ ɴᴇᴇᴅ ᴛᴏ ᴊᴏɪɴ ᴏᴜʀ ᴄʜᴀɴɴᴇʟs ᴛᴏ ᴜsᴇ ᴛʜᴇ 24/7 ᴜᴘᴛɪᴍᴇ ᴘɪɴɢᴇʀ\n"
-    "▔▔▔▔▔▔▔▔▔▔\n"
-    "<blockquote>› ᴊᴏɪɴ ᴛʜᴇ ᴄʜᴀɴɴᴇʟs ʙᴇʟᴏᴡ, ɪᴛ ᴏɴʟʏ ᴛᴀᴋᴇs ᴀ sᴇᴄᴏɴᴅ\n"
-    "⌇ ᴛʜᴇɴ ᴄᴏᴍᴇ ʙᴀᴄᴋ ᴀɴᴅ ᴛᴀᴘ ɪ'ᴠᴇ ᴊᴏɪɴᴇᴅ, ɪ'ʟʟ ʙᴇ ᴡᴀɪᴛɪɴɢ ʀɪɢʜᴛ ʜᴇʀᴇ</blockquote>\n"
-    "▔▔▔▔▔▔▔▔▔▔\n"
-    "≡ ʏᴏᴜʀ ᴍᴏɴɪᴛᴏʀs ᴀʀᴇ ᴏɴᴇ sᴛᴇᴘ ᴀᴡᴀʏ, ᴘʀᴏᴍɪsᴇ"
+    "✦ <b>» ʜᴇʏ!!, ~ {first} 🕊🥀 ~ʏᴏᴜ ɴᴇᴇᴅ ᴛᴏ ᴊᴏɪɴ ᴛʜᴇ ᴄʜᴀɴɴᴇʟs ᴛᴏ ᴜsᴇ ᴍᴇ... ❗️</b>"
 )
 
 
@@ -58,7 +52,7 @@ class FSubStates(StatesGroup):
 # INTERNAL HELPERS & KEYBOARDS
 # ============================================================
 def _settings_photo() -> Optional[str]:
-    return db.get_message("START_PHOTO") or None
+    return db.pick_random_photo("SETTINGS")
 
 
 async def _bg_set_fsub_unlocked(user_id: int, unlocked: bool) -> None:
@@ -162,7 +156,7 @@ def _build_fsub_panel_text() -> str:
 
 
 # ============================================================
-# PUBLIC FSUB CHECKER (FAST RAM-CACHED + NON-BLOCKING DB)
+# PUBLIC FSUB CHECKER (FAST RAM-CACHED + PARALLEL ASYNCIO.GATHER)
 # ============================================================
 async def _check_single_channel(
     bot: Bot, user_id: int, cid: int, cdata: list
@@ -183,14 +177,14 @@ async def _check_single_channel(
             is_member = True
             if is_request and db.has_submitted_join_request(user_id, cid):
                 if db.get_join_request_status(user_id, cid) != "approved":
-                    asyncio.create_task(db.update_join_request_status(user_id, cid, "approved"))
+                    spawn_bg_task(db.update_join_request_status(user_id, cid, "approved"))
     except TelegramBadRequest:
         is_member = False
     except TelegramForbiddenError:
         log.error(
             f"[FSUB FORBIDDEN] Bot is not an admin or lost access in channel '{name}' ({cid})."
         )
-        asyncio.create_task(_alert_owner_fsub_forbidden(bot, cid, name))
+        spawn_bg_task(_alert_owner_fsub_forbidden(bot, cid, name))
         return None
     except Exception as e:
         log.warning(f"FSub check error for {user_id} in {cid}: {e}")
@@ -205,7 +199,7 @@ async def _check_single_channel(
         if req_status == "pending":
             return None
         if req_status == "approved":
-            asyncio.create_task(db.remove_join_request(user_id, cid))
+            spawn_bg_task(db.remove_join_request(user_id, cid))
 
     # Generate fresh timed link if timer > 0, else use stored static link
     invite_link = stored_link
@@ -258,14 +252,14 @@ async def check_user_fsub(
     else:
         _FSUB_VERIFIED_CACHE.pop(user_id, None)
 
-    asyncio.create_task(_bg_set_fsub_unlocked(user_id, all_joined))
+    spawn_bg_task(_bg_set_fsub_unlocked(user_id, all_joined))
     return all_joined, unjoined
 
 
 def build_fsub_keyboard(
     unjoined: list[dict], check_callback: str = "verify_fsub"
 ) -> InlineKeyboardMarkup:
-    """Exact axbi-filestore FSub layout: 2-col Join buttons + Blue 'I've Joined' button."""
+    """2-col default Join buttons + full-width Blue 'I've Joined' button."""
     join_btns = [
         styled_btn(f"✦ ᴊᴏɪɴ {idx}", url=ch["link"])
         for idx, ch in enumerate(unjoined, start=1)
