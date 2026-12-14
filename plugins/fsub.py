@@ -1,5 +1,6 @@
 import asyncio
 import html
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -16,7 +17,7 @@ from aiogram.types import (
     Message,
 )
 
-from config import LOGGER
+from config import LOGGER, OWNER_ID
 from database import db
 from ui_helper import edit_or_anchor_menu, send_anchor_menu, styled_btn
 
@@ -29,6 +30,24 @@ _ACTIVE_STATUSES = {
     ChatMemberStatus.CREATOR,
 }
 
+# 60-second RAM cache for verified users (cleared instantly if user leaves a channel)
+_FSUB_VERIFIED_CACHE: dict[int, float] = {}
+_FSUB_CACHE_TTL = 60.0
+
+# Cooldown tracker so OWNER_ID isn't spammed if a channel loses bot admin rights
+_FORBIDDEN_ALERT_TS: dict[int, float] = {}
+_FORBIDDEN_COOLDOWN_SEC = 1800  # 30 minutes
+
+DEFAULT_FSUB_MSG = (
+    "<blockquote>✦ ᴡᴀɪᴛ ᴀ ᴍᴏᴍᴇɴᴛ, {first}~</blockquote>\n\n"
+    "ʏᴏᴜ ɴᴇᴇᴅ ᴛᴏ ᴊᴏɪɴ ᴏᴜʀ ᴄʜᴀɴɴᴇʟs ᴛᴏ ᴜsᴇ ᴛʜᴇ 24/7 ᴜᴘᴛɪᴍᴇ ᴘɪɴɢᴇʀ\n"
+    "▔▔▔▔▔▔▔▔▔▔\n"
+    "<blockquote>› ᴊᴏɪɴ ᴛʜᴇ ᴄʜᴀɴɴᴇʟs ʙᴇʟᴏᴡ, ɪᴛ ᴏɴʟʏ ᴛᴀᴋᴇs ᴀ sᴇᴄᴏɴᴅ\n"
+    "⌇ ᴛʜᴇɴ ᴄᴏᴍᴇ ʙᴀᴄᴋ ᴀɴᴅ ᴛᴀᴘ ɪ'ᴠᴇ ᴊᴏɪɴᴇᴅ, ɪ'ʟʟ ʙᴇ ᴡᴀɪᴛɪɴɢ ʀɪɢʜᴛ ʜᴇʀᴇ</blockquote>\n"
+    "▔▔▔▔▔▔▔▔▔▔\n"
+    "≡ ʏᴏᴜʀ ᴍᴏɴɪᴛᴏʀs ᴀʀᴇ ᴏɴᴇ sᴛᴇᴘ ᴀᴡᴀʏ, ᴘʀᴏᴍɪsᴇ"
+)
+
 
 class FSubStates(StatesGroup):
     waiting_add = State()
@@ -40,6 +59,41 @@ class FSubStates(StatesGroup):
 # ============================================================
 def _settings_photo() -> Optional[str]:
     return db.get_message("START_PHOTO") or None
+
+
+async def _bg_set_fsub_unlocked(user_id: int, unlocked: bool) -> None:
+    try:
+        await db.set_fsub_unlocked(user_id, unlocked)
+    except Exception as e:
+        log.warning(f"Background set_fsub_unlocked failed for {user_id}: {e}")
+
+
+async def _alert_owner_fsub_forbidden(bot: Bot, cid: int, name: str) -> None:
+    now = time.monotonic()
+    last = _FORBIDDEN_ALERT_TS.get(cid, 0.0)
+    if (now - last) < _FORBIDDEN_COOLDOWN_SEC:
+        return
+    _FORBIDDEN_ALERT_TS[cid] = now
+
+    if not OWNER_ID:
+        return
+
+    try:
+        await bot.send_message(
+            chat_id=OWNER_ID,
+            text=(
+                "<b>›› ✕ ꜰsᴜʙ ᴘᴇʀᴍɪssɪᴏɴ ᴇʀʀᴏʀ</b>\n\n"
+                "<blockquote>"
+                f"◈ ᴄʜᴀɴɴᴇʟ : <b>{html.escape(str(name))}</b>\n"
+                f"▸ ɪᴅ : <code>{cid}</code>\n"
+                "▸ ɪssᴜᴇ : <code>Bot is not an admin or lost access.</code>"
+                "</blockquote>\n\n"
+                "› <i>Promote the bot as admin in this channel or remove it from /admin → FSub Channels.</i>"
+            ),
+            parse_mode="HTML",
+        )
+    except Exception as e:
+        log.warning(f"Failed to notify owner about FSub forbidden channel {cid}: {e}")
 
 
 async def is_bot_channel_admin(bot: Bot, channel_id: int) -> tuple[bool, Optional[str]]:
@@ -108,7 +162,7 @@ def _build_fsub_panel_text() -> str:
 
 
 # ============================================================
-# PUBLIC FSUB CHECKER (USED BY start_monitor.py)
+# PUBLIC FSUB CHECKER (FAST RAM-CACHED + NON-BLOCKING DB)
 # ============================================================
 async def _check_single_channel(
     bot: Bot, user_id: int, cid: int, cdata: list
@@ -129,11 +183,14 @@ async def _check_single_channel(
             is_member = True
             if is_request and db.has_submitted_join_request(user_id, cid):
                 if db.get_join_request_status(user_id, cid) != "approved":
-                    await db.update_join_request_status(user_id, cid, "approved")
+                    asyncio.create_task(db.update_join_request_status(user_id, cid, "approved"))
     except TelegramBadRequest:
         is_member = False
     except TelegramForbiddenError:
-        log.warning(f"Bot lacks permission in FSub channel {name} ({cid}).")
+        log.error(
+            f"[FSUB FORBIDDEN] Bot is not an admin or lost access in channel '{name}' ({cid})."
+        )
+        asyncio.create_task(_alert_owner_fsub_forbidden(bot, cid, name))
         return None
     except Exception as e:
         log.warning(f"FSub check error for {user_id} in {cid}: {e}")
@@ -148,7 +205,7 @@ async def _check_single_channel(
         if req_status == "pending":
             return None
         if req_status == "approved":
-            await db.remove_join_request(user_id, cid)
+            asyncio.create_task(db.remove_join_request(user_id, cid))
 
     # Generate fresh timed link if timer > 0, else use stored static link
     invite_link = stored_link
@@ -171,14 +228,22 @@ async def _check_single_channel(
     return {"channel_id": cid, "name": name, "link": invite_link}
 
 
-async def check_user_fsub(bot: Bot, user_id: int) -> tuple[bool, list[dict]]:
+async def check_user_fsub(
+    bot: Bot, user_id: int, force_refresh: bool = False
+) -> tuple[bool, list[dict]]:
     """
-    Checks all dynamic FSub channels concurrently.
+    Checks all dynamic FSub channels concurrently with a 60s RAM cache for verified users.
     Returns (all_subscribed: bool, unjoined_channels: list[dict]).
     """
     channels = db.get_fsub_channels()
     if not channels:
         return True, []
+
+    now = time.monotonic()
+    if not force_refresh:
+        cached_ts = _FSUB_VERIFIED_CACHE.get(user_id)
+        if cached_ts and (now - cached_ts) < _FSUB_CACHE_TTL:
+            return True, []
 
     tasks = [
         _check_single_channel(bot, user_id, cid, cdata)
@@ -188,24 +253,27 @@ async def check_user_fsub(bot: Bot, user_id: int) -> tuple[bool, list[dict]]:
     unjoined = [r for r in results if isinstance(r, dict) and r.get("link")]
 
     all_joined = len(unjoined) == 0
-    await db.set_fsub_unlocked(user_id, all_joined)
+    if all_joined:
+        _FSUB_VERIFIED_CACHE[user_id] = now
+    else:
+        _FSUB_VERIFIED_CACHE.pop(user_id, None)
+
+    asyncio.create_task(_bg_set_fsub_unlocked(user_id, all_joined))
     return all_joined, unjoined
 
 
 def build_fsub_keyboard(
     unjoined: list[dict], check_callback: str = "verify_fsub"
 ) -> InlineKeyboardMarkup:
+    """Exact axbi-filestore FSub layout: 2-col Join buttons + Blue 'I've Joined' button."""
     join_btns = [
-        styled_btn(f"✦ ᴊᴏɪɴ {idx}", url=ch["link"], style="primary")
+        styled_btn(f"✦ ᴊᴏɪɴ {idx}", url=ch["link"])
         for idx, ch in enumerate(unjoined, start=1)
         if ch.get("link")
     ]
     rows = [join_btns[i : i + 2] for i in range(0, len(join_btns), 2)]
     rows.append(
-        [
-            styled_btn("✓ ɪ ᴊᴏɪɴᴇᴅ", callback_data=check_callback, style="success"),
-            styled_btn("◂ ʙᴀᴄᴋ", callback_data="home"),
-        ]
+        [styled_btn("↻ ɪ'ᴠᴇ ᴊᴏɪɴᴇᴅ", callback_data=check_callback, style="primary")]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -255,6 +323,7 @@ async def on_chat_member_updated(event: ChatMemberUpdated):
             if db.has_submitted_join_request(user.id, cid):
                 await db.update_join_request_status(user.id, cid, "approved")
         elif old_status in _ACTIVE_STATUSES and new_status not in _ACTIVE_STATUSES:
+            _FSUB_VERIFIED_CACHE.pop(user.id, None)
             if db.has_submitted_join_request(user.id, cid):
                 await db.remove_join_request(user.id, cid)
             await db.set_fsub_unlocked(user.id, False)
@@ -453,6 +522,7 @@ async def msg_fsub_add(message: Message, state: FSMContext, bot: Bot):
         )
         return
 
+    _FSUB_VERIFIED_CACHE.clear()
     await db.add_fsub_channel(cid, [title, link, is_request, timer])
     await state.clear()
 
@@ -537,6 +607,7 @@ async def msg_fsub_rm(message: Message, state: FSMContext, bot: Bot):
         )
         return
 
+    _FSUB_VERIFIED_CACHE.clear()
     await state.clear()
     await send_anchor_menu(
         bot=bot,

@@ -248,18 +248,23 @@ async def edit_or_anchor_menu(
 # KEYBOARDS (BLUE & RED THEME)
 # ============================================================
 def kb_home(is_admin: bool = False) -> InlineKeyboardMarkup:
-    rows = [
+    rows = []
+    if is_admin:
+        rows.append([styled_btn("⚙ sᴇᴛᴛɪɴɢs", callback_data="settings")])
+
+    rows.append(
         [
             styled_btn("＋ ᴀᴅᴅ ᴍᴏɴɪᴛᴏʀ", callback_data="add_monitor", style="primary"),
             styled_btn("◈ ᴍʏ ᴍᴏɴɪᴛᴏʀs", callback_data="my_monitors", style="primary"),
-        ],
+        ]
+    )
+    rows.append(
         [
-            styled_btn("✦ ʜᴏᴡ ᴛᴏ ᴜsᴇ", callback_data="how_to_use", style="primary"),
-            styled_btn("◈ ᴍᴀɪɴ ᴄʜᴀɴɴᴇʟ", url=MAIN_CHANNEL_URL, style="primary"),
-        ],
-    ]
-    if is_admin:
-        rows.append([styled_btn("✦ sᴇᴛᴛɪɴɢs", callback_data="settings", style="danger")])
+            styled_btn("◈ ʜᴏᴡ ᴛᴏ ᴜsᴇ", callback_data="how_to_use", style="primary"),
+            styled_btn("❖ ᴍᴀɪɴ ᴄʜᴀɴɴᴇʟ", url=MAIN_CHANNEL_URL, style="primary"),
+        ]
+    )
+    rows.append([styled_btn("✕ ᴄʟᴏsᴇ ɪᴛ", callback_data="close", style="danger")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 

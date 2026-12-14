@@ -16,7 +16,7 @@ from config import (
 )
 from database import db
 from pinger import check_single_monitor, validate_public_url
-from plugins.fsub import build_fsub_keyboard, check_user_fsub
+from plugins.fsub import DEFAULT_FSUB_MSG, build_fsub_keyboard, check_user_fsub
 from ui_helper import (
     edit_or_anchor_menu,
     format_monitor_card,
@@ -25,12 +25,18 @@ from ui_helper import (
     kb_how_to_use,
     kb_monitor_control,
     kb_monitors_list,
+    safe_delete_message,
     send_anchor_menu,
-    sync_bot_commands,
 )
 
 log = LOGGER(__name__)
 router = Router(name="start_monitor")
+
+DEFAULT_START_CAPTION = (
+    "<b>↻ 24/7 ᴜᴘᴛɪᴍᴇ ᴘɪɴɢᴇʀ</b>\n\n"
+    "<blockquote>◈ ᴡᴇʟᴄᴏᴍᴇ {first}, ᴋᴇᴇᴘ ʏᴏᴜʀ ᴡᴇʙ sᴇʀᴠɪᴄᴇs &amp; ʙᴏᴛs ᴏɴʟɪɴᴇ 24/7 "
+    "ᴡɪᴛʜ ᴀᴜᴛᴏ-ᴘɪɴɢs ᴇᴠᴇʀʏ {interval}ᴍ &amp; ɪɴsᴛᴀɴᴛ ᴅᴏᴡɴᴛɪᴍᴇ ᴀʟᴇʀᴛs..</blockquote>"
+)
 
 
 class AddMonitorStates(StatesGroup):
@@ -70,7 +76,7 @@ def _build_home_text(user_id: int, first_name: str) -> str:
     safe_name = html.escape(first_name or "there")
     active = db.count_user_monitors(user_id)
     limit = db.get_user_limit(user_id)
-    template = db.get_message("START") or MESSAGES["START"]
+    template = db.get_message("START") or DEFAULT_START_CAPTION
     return (
         template.replace("{first}", safe_name)
         .replace("{active}", str(active))
@@ -88,7 +94,7 @@ def _build_fsub_text(user_id: int, first_name: str) -> str:
     safe_name = html.escape(first_name or "there")
     active = db.count_user_monitors(user_id)
     limit = db.get_user_limit(user_id)
-    template = db.get_message("FSUB") or MESSAGES["LIMIT_REACHED"]
+    template = db.get_message("FSUB") or DEFAULT_FSUB_MSG
     return (
         template.replace("{first}", safe_name)
         .replace("{active}", str(active))
@@ -107,8 +113,8 @@ async def _enforce_fsub(
     is_callback: bool = False,
 ) -> bool:
     """
-    Returns True if user is allowed to proceed (admin, no FSub channels, or all joined).
-    Returns False and renders the FSub gate if non-admin has unjoined channels.
+    Fast RAM-cached FSub gate (mirrors axbi-filestore).
+    Returns True if allowed; returns False and renders FSub gate if unjoined.
     """
     if db.is_admin(user_id) or not db.get_fsub_channels():
         return True
@@ -145,7 +151,7 @@ async def _enforce_fsub(
 
 
 # ============================================================
-# /start, HOME & HOW TO USE NAVIGATION
+# /start, HOME, HOW TO USE & CLOSE NAVIGATION
 # ============================================================
 @router.message(CommandStart())
 async def cmd_start(message: Message, state: FSMContext, bot: Bot):
@@ -163,11 +169,10 @@ async def cmd_start(message: Message, state: FSMContext, bot: Bot):
         )
         return
 
-    # Non-blocking background DB sync + command menu refresh
+    # Non-blocking background DB sync for instant /start response
     asyncio.create_task(_sync_user_bg(user_id, user.username, user.first_name))
-    asyncio.create_task(sync_bot_commands(bot, target_user_id=user_id))
 
-    # FSub gate for non-admin users
+    # Fast FSub gate for non-admin users
     allowed = await _enforce_fsub(
         bot=bot,
         user_id=user_id,
@@ -236,6 +241,13 @@ async def cb_how_to_use(callback: CallbackQuery, state: FSMContext, bot: Bot):
     )
 
 
+@router.callback_query(F.data == "close")
+async def cb_close(callback: CallbackQuery, state: FSMContext, bot: Bot):
+    await callback.answer()
+    await state.clear()
+    await safe_delete_message(bot, callback.message.chat.id, callback.message.message_id)
+
+
 # ============================================================
 # 2-STEP ADD MONITOR FLOW + DYNAMIC FORCE-SUB GATE
 # ============================================================
@@ -253,7 +265,10 @@ async def cb_add_monitor(callback: CallbackQuery, state: FSMContext, bot: Bot):
         is_callback=True,
     )
     if not allowed:
-        await callback.answer("✕ Please join all channels first.", show_alert=True)
+        await callback.answer(
+            "✦ ᴏᴏᴘs, ɴᴏᴛ ʏᴇᴛ ~ ᴊᴏɪɴ ᴀʟʟ ᴄʜᴀɴɴᴇʟs ꜰɪʀsᴛ ✧",
+            show_alert=True,
+        )
         return
 
     active = db.count_user_monitors(user_id)
@@ -282,34 +297,28 @@ async def cb_add_monitor(callback: CallbackQuery, state: FSMContext, bot: Bot):
 async def cb_verify_fsub(callback: CallbackQuery, state: FSMContext, bot: Bot):
     user = callback.from_user
     user_id = user.id
-    all_joined, unjoined = await check_user_fsub(bot, user_id)
+    all_joined, _ = await check_user_fsub(bot, user_id, force_refresh=True)
 
     if not all_joined:
-        await callback.answer("✕ Please join all channels first.", show_alert=True)
-        text = _build_fsub_text(user_id, user.first_name or "there")
-        await edit_or_anchor_menu(
-            bot=bot,
-            user_id=user_id,
-            chat_id=callback.message.chat.id,
-            text=text,
-            reply_markup=build_fsub_keyboard(unjoined, check_callback="verify_fsub"),
-            message_id=callback.message.message_id,
-            photo=_fsub_photo(),
+        await callback.answer(
+            "✦ ᴏᴏᴘs, ɴᴏᴛ ʏᴇᴛ ~ ᴊᴏɪɴ ᴀʟʟ ᴄʜᴀɴɴᴇʟs ꜰɪʀsᴛ ✧",
+            show_alert=True,
         )
         return
 
-    await callback.answer("✓ Verified! Welcome.")
+    await callback.answer()
     await state.clear()
+
+    # Exact axbi-filestore flow: delete FSub gate & open fresh Start Menu
+    await safe_delete_message(bot, callback.message.chat.id, callback.message.message_id)
     text = _build_home_text(user_id, user.first_name or "there")
-    await edit_or_anchor_menu(
+    await send_anchor_menu(
         bot=bot,
         user_id=user_id,
         chat_id=callback.message.chat.id,
         text=text,
         reply_markup=kb_home(is_admin=db.is_admin(user_id)),
-        message_id=callback.message.message_id,
         photo=_start_photo(),
-        media_changed=_has_distinct_fsub_photo(),
     )
 
 
@@ -487,7 +496,10 @@ async def cb_my_monitors(callback: CallbackQuery, state: FSMContext, bot: Bot):
         is_callback=True,
     )
     if not allowed:
-        await callback.answer("✕ Please join all channels first.", show_alert=True)
+        await callback.answer(
+            "✦ ᴏᴏᴘs, ɴᴏᴛ ʏᴇᴛ ~ ᴊᴏɪɴ ᴀʟʟ ᴄʜᴀɴɴᴇʟs ꜰɪʀsᴛ ✧",
+            show_alert=True,
+        )
         return
 
     await callback.answer()
