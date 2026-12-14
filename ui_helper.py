@@ -280,7 +280,7 @@ def kb_home(is_admin: bool = False) -> InlineKeyboardMarkup:
         ],
         [
             styled_btn("✦ ʜᴏᴡ ᴛᴏ ᴜsᴇ", callback_data="how_to_use", style="primary"),
-            styled_btn("◈ ᴍᴀɪɴ ᴄʜᴀɴɴᴇʟ", url="https://t.me/AxbiOfficial", style="primary"),
+            styled_btn("◈ ᴍᴀɪɴ ᴄʜᴀɴɴᴇʟ", url="https://t.me/insaneavii", style="primary"),
         ],
     ]
     if is_admin:
