@@ -25,6 +25,7 @@ from ui_helper import (
     kb_how_to_use,
     kb_monitor_control,
     kb_monitors_list,
+    send_anchor_menu,
     sync_bot_commands,
 )
 
@@ -54,7 +55,6 @@ def _has_distinct_fsub_photo() -> bool:
 
 
 async def _sync_user_bg(user_id: int, username: Optional[str], first_name: Optional[str]) -> None:
-    asyncio.create_task(sync_bot_commands(bot, target_user_id=user_id))
     try:
         await db.add_user(
             user_id=user_id,
@@ -118,6 +118,7 @@ async def cmd_start(message: Message, state: FSMContext, bot: Bot):
 
     # Non-blocking background DB sync for instant /start response
     asyncio.create_task(_sync_user_bg(user_id, user.username, user.first_name))
+    asyncio.create_task(sync_bot_commands(bot, target_user_id=user_id))
 
     text = _build_home_text(user_id, user.first_name or "there")
     await send_anchor_menu(
