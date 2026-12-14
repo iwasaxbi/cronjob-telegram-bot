@@ -11,8 +11,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
 from config import LOGGER, MESSAGES, OWNER_ID
 from database import db
-from ui_helper import edit_or_anchor_menu, send_anchor_menu, styled_btn
-
+from ui_helper import edit_or_anchor_menu, send_anchor_menu, styled_btn, sync_bot_commands
 log = LOGGER(__name__)
 router = Router(name="admin")
 
@@ -231,6 +230,23 @@ async def cmd_help(message: Message):
 
 
 @router.message(Command("users", "stats"))
+
+@router.message(Command("setcmds"))
+async def cmd_setcmds(message: Message, bot: Bot):
+    user = message.from_user
+    if not user or not db.is_admin(user.id):
+        return
+
+    default_ok, synced_admins = await sync_bot_commands(bot)
+    await sync_bot_commands(bot, target_user_id=user.id)
+
+    await message.answer(
+        "<blockquote>✓ ᴍᴇɴᴜ ᴄᴏᴍᴍᴀɴᴅs ʀᴇꜰʀᴇsʜᴇᴅ</blockquote>\n\n"
+        f"▸ ᴅᴇꜰᴀᴜʟᴛ sᴄᴏᴘᴇ : <code>{'✓ ᴏᴋ' if default_ok else '✕ ꜰᴀɪʟᴇᴅ'}</code>\n"
+        f"▸ ᴀᴅᴍɪɴs sʏɴᴄᴇᴅ : <code>{synced_admins}</code>\n\n"
+        "<i>ɪꜰ ᴛʜᴇ ᴍᴇɴᴜ sᴛɪʟʟ sʜᴏᴡs ᴏʟᴅ ᴄᴏᴍᴍᴀɴᴅs, ʀᴇsᴛᴀʀᴛ ᴛʜᴇ ᴛᴇʟᴇɢʀᴀᴍ ᴀᴘᴘ ᴏɴᴄᴇ.</i>",
+        parse_mode="HTML",
+    )
 async def cmd_stats(message: Message):
     user = message.from_user
     if not user or not db.is_admin(user.id):

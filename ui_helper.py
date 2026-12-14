@@ -6,6 +6,9 @@ from typing import Optional
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.types import (
+    BotCommand,
+    BotCommandScopeChat,
+    BotCommandScopeDefault,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InputMediaPhoto,
@@ -357,3 +360,60 @@ def format_monitor_card(mon: dict) -> str:
         f"▸ ʟᴀsᴛ ᴄʜᴇᴄᴋ : <code>{checked_text}</code>"
         f"</blockquote>"
     )
+
+# ============================================================
+# TELEGRAM MENU COMMANDS SYNC (DELETE + SET FORCE REFRESH)
+# ============================================================
+USER_BOT_COMMANDS = [
+    BotCommand(command="start", description="Open 24/7 Uptime Pinger"),
+    BotCommand(command="help", description="Show available commands"),
+]
+
+ADMIN_BOT_COMMANDS = [
+    BotCommand(command="start", description="Open 24/7 Uptime Pinger"),
+    BotCommand(command="admin", description="Open Settings Panel"),
+    BotCommand(command="broadcast", description="Reply to broadcast to all users"),
+    BotCommand(command="users", description="View user & monitor stats"),
+    BotCommand(command="stats", description="View bot statistics"),
+    BotCommand(command="ban", description="Ban a user by ID"),
+    BotCommand(command="unban", description="Unban a user by ID"),
+    BotCommand(command="setcmds", description="Force refresh menu commands"),
+    BotCommand(command="help", description="Show available commands"),
+]
+
+
+async def sync_bot_commands(bot: Bot, target_user_id: Optional[int] = None) -> tuple[bool, int]:
+    """
+    If target_user_id is given -> refreshes menu commands for that specific user/admin.
+    Otherwise -> clears & re-registers default + all admin chat scopes globally.
+    """
+    if target_user_id is not None:
+        cmds = ADMIN_BOT_COMMANDS if db.is_admin(target_user_id) else USER_BOT_COMMANDS
+        scope = BotCommandScopeChat(chat_id=target_user_id)
+        try:
+            await bot.delete_my_commands(scope=scope)
+            await bot.set_my_commands(cmds, scope=scope)
+            return True, 1
+        except Exception as e:
+            log.warning(f"Failed to sync commands for {target_user_id}: {e}")
+            return False, 0
+
+    default_ok = False
+    try:
+        await bot.delete_my_commands(scope=BotCommandScopeDefault())
+        await bot.set_my_commands(USER_BOT_COMMANDS, scope=BotCommandScopeDefault())
+        default_ok = True
+    except Exception as e:
+        log.warning(f"Failed to sync default commands: {e}")
+
+    synced_admins = 0
+    for admin_id in db.get_admins():
+        scope = BotCommandScopeChat(chat_id=admin_id)
+        try:
+            await bot.delete_my_commands(scope=scope)
+            await bot.set_my_commands(ADMIN_BOT_COMMANDS, scope=scope)
+            synced_admins += 1
+        except Exception as e:
+            log.warning(f"Failed to sync admin commands for {admin_id}: {e}")
+
+    return default_ok, synced_admins
