@@ -97,6 +97,53 @@ def _build_fsub_text(user_id: int, first_name: str) -> str:
     )
 
 
+async def _enforce_fsub(
+    bot: Bot,
+    user_id: int,
+    first_name: str,
+    chat_id: int,
+    message_id: Optional[int] = None,
+    user_msg_id: Optional[int] = None,
+    is_callback: bool = False,
+) -> bool:
+    """
+    Returns True if user is allowed to proceed (admin, no FSub channels, or all joined).
+    Returns False and renders the FSub gate if non-admin has unjoined channels.
+    """
+    if db.is_admin(user_id) or not db.get_fsub_channels():
+        return True
+
+    all_joined, unjoined = await check_user_fsub(bot, user_id)
+    if all_joined:
+        return True
+
+    text = _build_fsub_text(user_id, first_name or "there")
+    markup = build_fsub_keyboard(unjoined, check_callback="verify_fsub")
+
+    if is_callback:
+        await edit_or_anchor_menu(
+            bot=bot,
+            user_id=user_id,
+            chat_id=chat_id,
+            text=text,
+            reply_markup=markup,
+            message_id=message_id,
+            photo=_fsub_photo(),
+            media_changed=_has_distinct_fsub_photo(),
+        )
+    else:
+        await send_anchor_menu(
+            bot=bot,
+            user_id=user_id,
+            chat_id=chat_id,
+            text=text,
+            reply_markup=markup,
+            user_msg_id=user_msg_id,
+            photo=_fsub_photo(),
+        )
+    return False
+
+
 # ============================================================
 # /start, HOME & HOW TO USE NAVIGATION
 # ============================================================
@@ -116,9 +163,21 @@ async def cmd_start(message: Message, state: FSMContext, bot: Bot):
         )
         return
 
-    # Non-blocking background DB sync for instant /start response
+    # Non-blocking background DB sync + command menu refresh
     asyncio.create_task(_sync_user_bg(user_id, user.username, user.first_name))
     asyncio.create_task(sync_bot_commands(bot, target_user_id=user_id))
+
+    # FSub gate for non-admin users
+    allowed = await _enforce_fsub(
+        bot=bot,
+        user_id=user_id,
+        first_name=user.first_name or "there",
+        chat_id=message.chat.id,
+        user_msg_id=message.message_id,
+        is_callback=False,
+    )
+    if not allowed:
+        return
 
     text = _build_home_text(user_id, user.first_name or "there")
     await send_anchor_menu(
@@ -138,6 +197,17 @@ async def cb_home(callback: CallbackQuery, state: FSMContext, bot: Bot):
     await state.clear()
 
     user = callback.from_user
+    allowed = await _enforce_fsub(
+        bot=bot,
+        user_id=user.id,
+        first_name=user.first_name or "there",
+        chat_id=callback.message.chat.id,
+        message_id=callback.message.message_id,
+        is_callback=True,
+    )
+    if not allowed:
+        return
+
     text = _build_home_text(user.id, user.first_name or "there")
     await edit_or_anchor_menu(
         bot=bot,
@@ -167,41 +237,33 @@ async def cb_how_to_use(callback: CallbackQuery, state: FSMContext, bot: Bot):
 
 
 # ============================================================
-# 2-STEP ADD MONITOR FLOW + DYNAMIC FORCE-SUB BONUS
+# 2-STEP ADD MONITOR FLOW + DYNAMIC FORCE-SUB GATE
 # ============================================================
 @router.callback_query(F.data == "add_monitor")
 async def cb_add_monitor(callback: CallbackQuery, state: FSMContext, bot: Bot):
     user = callback.from_user
     user_id = user.id
+
+    allowed = await _enforce_fsub(
+        bot=bot,
+        user_id=user_id,
+        first_name=user.first_name or "there",
+        chat_id=callback.message.chat.id,
+        message_id=callback.message.message_id,
+        is_callback=True,
+    )
+    if not allowed:
+        await callback.answer("✕ Please join all channels first.", show_alert=True)
+        return
+
     active = db.count_user_monitors(user_id)
     limit = db.get_user_limit(user_id)
-
     if active >= limit:
-        if db.get_fsub_channels() and limit < FSUB_MONITOR_LIMIT:
-            all_joined, unjoined = await check_user_fsub(bot, user_id)
-            if all_joined:
-                limit = db.get_user_limit(user_id)
-            else:
-                await callback.answer()
-                text = _build_fsub_text(user_id, user.first_name or "there")
-                await edit_or_anchor_menu(
-                    bot=bot,
-                    user_id=user_id,
-                    chat_id=callback.message.chat.id,
-                    text=text,
-                    reply_markup=build_fsub_keyboard(unjoined, check_callback="verify_fsub"),
-                    message_id=callback.message.message_id,
-                    photo=_fsub_photo(),
-                    media_changed=_has_distinct_fsub_photo(),
-                )
-                return
-
-        if active >= limit:
-            await callback.answer(
-                f"✕ Limit reached ({active}/{limit}). Delete an old monitor first.",
-                show_alert=True,
-            )
-            return
+        await callback.answer(
+            f"✕ Limit reached ({active}/{limit}). Delete an old monitor first.",
+            show_alert=True,
+        )
+        return
 
     await callback.answer()
     await state.set_state(AddMonitorStates.waiting_url)
@@ -236,14 +298,15 @@ async def cb_verify_fsub(callback: CallbackQuery, state: FSMContext, bot: Bot):
         )
         return
 
-    await callback.answer("✓ Bonus unlocked!")
-    await state.set_state(AddMonitorStates.waiting_url)
+    await callback.answer("✓ Verified! Welcome.")
+    await state.clear()
+    text = _build_home_text(user_id, user.first_name or "there")
     await edit_or_anchor_menu(
         bot=bot,
         user_id=user_id,
         chat_id=callback.message.chat.id,
-        text=MESSAGES["ADD_URL_PROMPT"],
-        reply_markup=kb_cancel(),
+        text=text,
+        reply_markup=kb_home(is_admin=db.is_admin(user_id)),
         message_id=callback.message.message_id,
         photo=_start_photo(),
         media_changed=_has_distinct_fsub_photo(),
@@ -414,11 +477,24 @@ async def _render_monitors_list(bot: Bot, user_id: int, chat_id: int, message_id
 
 @router.callback_query(F.data == "my_monitors")
 async def cb_my_monitors(callback: CallbackQuery, state: FSMContext, bot: Bot):
+    user = callback.from_user
+    allowed = await _enforce_fsub(
+        bot=bot,
+        user_id=user.id,
+        first_name=user.first_name or "there",
+        chat_id=callback.message.chat.id,
+        message_id=callback.message.message_id,
+        is_callback=True,
+    )
+    if not allowed:
+        await callback.answer("✕ Please join all channels first.", show_alert=True)
+        return
+
     await callback.answer()
     await state.clear()
     await _render_monitors_list(
         bot=bot,
-        user_id=callback.from_user.id,
+        user_id=user.id,
         chat_id=callback.message.chat.id,
         message_id=callback.message.message_id,
     )
