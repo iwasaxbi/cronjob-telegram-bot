@@ -1,0 +1,491 @@
+import asyncio
+import html
+from datetime import datetime, timedelta, timezone
+from typing import Optional
+
+from aiogram import Bot, F, Router
+from aiogram.enums import ChatMemberStatus
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import (
+    CallbackQuery,
+    ChatJoinRequest,
+    ChatMemberUpdated,
+    InlineKeyboardMarkup,
+    Message,
+)
+
+from config import ADMINS, LOGGER, OWNER_ID
+from database import db
+from ui_helper import edit_or_anchor_menu, send_anchor_menu, styled_btn
+
+log = LOGGER(__name__)
+router = Router(name="fsub")
+
+_ACTIVE_STATUSES = {
+    ChatMemberStatus.MEMBER,
+    ChatMemberStatus.ADMINISTRATOR,
+    ChatMemberStatus.CREATOR,
+}
+
+
+class FSubStates(StatesGroup):
+    waiting_add = State()
+    waiting_remove = State()
+
+
+# ============================================================
+# INTERNAL HELPERS & KEYBOARDS
+# ============================================================
+def _is_admin(user_id: int) -> bool:
+    return user_id == OWNER_ID or user_id in ADMINS
+
+
+async def is_bot_channel_admin(bot: Bot, channel_id: int) -> tuple[bool, Optional[str]]:
+    try:
+        me = await bot.get_me()
+        member = await bot.get_chat_member(chat_id=channel_id, user_id=me.id)
+        if member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
+            return False, "ʙᴏᴛ ɪs ɴᴏᴛ ᴀɴ ᴀᴅᴍɪɴ ɪɴ ᴛʜɪs ᴄʜᴀɴɴᴇʟ."
+        if member.status == ChatMemberStatus.ADMINISTRATOR and not getattr(
+            member, "can_invite_users", False
+        ):
+            return False, "ʙᴏᴛ ɴᴇᴇᴅs <code>ᴄᴀɴ_ɪɴᴠɪᴛᴇ_ᴜsᴇʀs</code> ᴘᴇʀᴍɪssɪᴏɴ."
+        return True, None
+    except TelegramForbiddenError:
+        return False, "ʙᴏᴛ ʜᴀs ɴᴏ ᴀᴄᴄᴇss ᴛᴏ ᴛʜɪs ᴄʜᴀɴɴᴇʟ."
+    except TelegramBadRequest as e:
+        return False, html.escape(str(e))
+    except Exception as e:
+        return False, html.escape(str(e))
+
+
+def _kb_fsub_admin() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                styled_btn("＋ ᴀᴅᴅ ᴄʜᴀɴɴᴇʟ", callback_data="fsub:add", style="primary"),
+                styled_btn("✕ ʀᴇᴍᴏᴠᴇ", callback_data="fsub:rm", style="danger"),
+            ],
+            [
+                styled_btn("◂ ʙᴀᴄᴋ", callback_data="admin:panel"),
+            ],
+        ]
+    )
+
+
+def _kb_fsub_cancel() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [styled_btn("✕ ᴄᴀɴᴄᴇʟ", callback_data="fsub:panel", style="danger")]
+        ]
+    )
+
+
+def _build_fsub_panel_text() -> str:
+    channels = db.get_fsub_channels()
+    if channels:
+        lines = []
+        for cid, cdata in channels.items():
+            name = html.escape(str(cdata[0])) if len(cdata) > 0 else "Unknown"
+            req_flag = "✓" if (len(cdata) > 2 and cdata[2]) else "✕"
+            timer_val = cdata[3] if len(cdata) > 3 else 0
+            timer_str = f"{timer_val}ᴍ" if timer_val > 0 else "∞"
+            lines.append(
+                f"▸ <b>{name}</b> (<code>{cid}</code>)\n"
+                f"   ʀᴇǫᴜᴇsᴛ : <code>{req_flag}</code>  |  ᴛɪᴍᴇʀ : <code>{timer_str}</code>"
+            )
+        body = "\n".join(lines)
+    else:
+        body = "▸ <i>ɴᴏ ꜰᴏʀᴄᴇ-sᴜʙ ᴄʜᴀɴɴᴇʟs ᴄᴏɴꜰɪɢᴜʀᴇᴅ.</i>"
+
+    return (
+        "<b>›› ◈ ꜰᴏʀᴄᴇ-sᴜʙ sᴇᴛᴛɪɴɢs</b>\n\n"
+        f"<blockquote>{body}</blockquote>\n"
+        "› ᴀᴅᴅ ᴏʀ ʀᴇᴍᴏᴠᴇ ᴄʜᴀɴɴᴇʟs ʙᴇʟᴏᴡ."
+    )
+
+
+# ============================================================
+# PUBLIC FSUB CHECKER (USED BY start_monitor.py)
+# ============================================================
+async def _check_single_channel(
+    bot: Bot, user_id: int, cid: int, cdata: list
+) -> Optional[dict]:
+    """
+    Returns None if user is subscribed (or has a valid pending join request).
+    Returns {"channel_id": cid, "name": name, "link": invite_link} if NOT subscribed.
+    """
+    name = cdata[0] if len(cdata) > 0 else "Channel"
+    stored_link = cdata[1] if len(cdata) > 1 else None
+    is_request = bool(cdata[2]) if len(cdata) > 2 else False
+    timer = int(cdata[3]) if len(cdata) > 3 else 0
+
+    is_member = False
+    try:
+        member = await bot.get_chat_member(chat_id=cid, user_id=user_id)
+        if member.status in _ACTIVE_STATUSES:
+            is_member = True
+            if is_request and db.has_submitted_join_request(user_id, cid):
+                if db.get_join_request_status(user_id, cid) != "approved":
+                    await db.update_join_request_status(user_id, cid, "approved")
+    except TelegramBadRequest:
+        is_member = False
+    except TelegramForbiddenError:
+        log.warning(f"Bot lacks permission in FSub channel {name} ({cid}).")
+        return None
+    except Exception as e:
+        log.warning(f"FSub check error for {user_id} in {cid}: {e}")
+        return None
+
+    if is_member:
+        return None
+
+    # Not a member — check pending join request if request-mode is enabled
+    if is_request and db.has_submitted_join_request(user_id, cid):
+        req_status = db.get_join_request_status(user_id, cid)
+        if req_status == "pending":
+            return None
+        if req_status == "approved":
+            # User was approved earlier but later left the channel
+            await db.remove_join_request(user_id, cid)
+
+    # Generate fresh timed link if timer > 0, else use stored static link
+    invite_link = stored_link
+    if timer > 0 or not invite_link:
+        try:
+            expire_dt = (
+                datetime.now(timezone.utc) + timedelta(minutes=timer)
+                if timer > 0
+                else None
+            )
+            link_obj = await bot.create_chat_invite_link(
+                chat_id=cid,
+                expire_date=expire_dt,
+                creates_join_request=is_request,
+            )
+            invite_link = link_obj.invite_link
+        except Exception as e:
+            log.warning(f"Failed to create invite link for {name} ({cid}): {e}")
+
+    return {"channel_id": cid, "name": name, "link": invite_link}
+
+
+async def check_user_fsub(bot: Bot, user_id: int) -> tuple[bool, list[dict]]:
+    """
+    Checks all dynamic FSub channels concurrently.
+    Returns (all_subscribed: bool, unjoined_channels: list[dict]).
+    """
+    channels = db.get_fsub_channels()
+    if not channels:
+        return True, []
+
+    tasks = [
+        _check_single_channel(bot, user_id, cid, cdata)
+        for cid, cdata in channels.items()
+    ]
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    unjoined = [r for r in results if isinstance(r, dict) and r.get("link")]
+
+    all_joined = len(unjoined) == 0
+    await db.set_fsub_unlocked(user_id, all_joined)
+    return all_joined, unjoined
+
+
+def build_fsub_keyboard(
+    unjoined: list[dict], check_callback: str = "verify_fsub"
+) -> InlineKeyboardMarkup:
+    join_btns = [
+        styled_btn(f"✦ ᴊᴏɪɴ {idx}", url=ch["link"], style="primary")
+        for idx, ch in enumerate(unjoined, start=1)
+        if ch.get("link")
+    ]
+    rows = [join_btns[i : i + 2] for i in range(0, len(join_btns), 2)]
+    rows.append(
+        [
+            styled_btn("✓ ɪ ᴊᴏɪɴᴇᴅ", callback_data=check_callback, style="success"),
+            styled_btn("◂ ʙᴀᴄᴋ", callback_data="home"),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+# ============================================================
+# REAL-TIME JOIN REQUEST & MEMBER UPDATE LISTENERS
+# ============================================================
+@router.chat_join_request()
+async def on_chat_join_request(join_request: ChatJoinRequest):
+    cid = join_request.chat.id
+    if cid not in db.get_fsub_channels():
+        return
+
+    user = join_request.from_user
+    if not user or user.is_bot:
+        return
+    if await db.is_banned(user.id):
+        return
+
+    try:
+        if not await db.present_user(user.id):
+            await db.add_user(
+                user_id=user.id,
+                username=user.username,
+                first_name=user.first_name,
+            )
+        await db.add_join_request(user.id, cid)
+    except Exception as e:
+        log.error(f"Join request handler error ({user.id} in {cid}): {e}")
+
+
+@router.chat_member()
+async def on_chat_member_updated(event: ChatMemberUpdated):
+    cid = event.chat.id
+    if cid not in db.get_fsub_channels():
+        return
+
+    user = event.new_chat_member.user
+    if not user or user.is_bot:
+        return
+
+    old_status = event.old_chat_member.status
+    new_status = event.new_chat_member.status
+
+    try:
+        if new_status in _ACTIVE_STATUSES and old_status not in _ACTIVE_STATUSES:
+            if db.has_submitted_join_request(user.id, cid):
+                await db.update_join_request_status(user.id, cid, "approved")
+        elif old_status in _ACTIVE_STATUSES and new_status not in _ACTIVE_STATUSES:
+            if db.has_submitted_join_request(user.id, cid):
+                await db.remove_join_request(user.id, cid)
+            await db.set_fsub_unlocked(user.id, False)
+    except Exception as e:
+        log.error(f"Chat member update error ({user.id} in {cid}): {e}")
+
+
+# ============================================================
+# ADMIN FSUB MANAGEMENT PANEL
+# ============================================================
+@router.callback_query(F.data == "fsub:panel")
+async def cb_fsub_panel(callback: CallbackQuery, state: FSMContext, bot: Bot):
+    user_id = callback.from_user.id
+    if not _is_admin(user_id):
+        await callback.answer("✕ Unauthorized.", show_alert=True)
+        return
+
+    await callback.answer()
+    await state.clear()
+    await edit_or_anchor_menu(
+        bot=bot,
+        user_id=user_id,
+        chat_id=callback.message.chat.id,
+        text=_build_fsub_panel_text(),
+        reply_markup=_kb_fsub_admin(),
+        message_id=callback.message.message_id,
+    )
+
+
+@router.callback_query(F.data == "fsub:add")
+async def cb_fsub_add(callback: CallbackQuery, state: FSMContext, bot: Bot):
+    user_id = callback.from_user.id
+    if not _is_admin(user_id):
+        await callback.answer("✕ Unauthorized.", show_alert=True)
+        return
+
+    await callback.answer()
+    await state.set_state(FSubStates.waiting_add)
+    prompt = (
+        "<b>›› ＋ ᴀᴅᴅ ꜰsᴜʙ ᴄʜᴀɴɴᴇʟ</b>\n\n"
+        "<blockquote>"
+        "◈ sᴇɴᴅ : <code>channel_id request timer</code>\n"
+        "▸ ᴇxᴀᴍᴘʟᴇ : <code>-1001234567890 yes 5</code>\n\n"
+        "› <code>request</code> : <code>yes</code> / <code>no</code> (ᴊᴏɪɴ ʀᴇǫᴜᴇsᴛ ᴍᴏᴅᴇ)\n"
+        "› <code>timer</code> : <code>0</code> (ᴘᴇʀᴍᴀɴᴇɴᴛ ʟɪɴᴋ) ᴏʀ ᴍɪɴᴜᴛᴇs (&gt;0)"
+        "</blockquote>"
+    )
+    await edit_or_anchor_menu(
+        bot=bot,
+        user_id=user_id,
+        chat_id=callback.message.chat.id,
+        text=prompt,
+        reply_markup=_kb_fsub_cancel(),
+        message_id=callback.message.message_id,
+    )
+
+
+@router.message(FSubStates.waiting_add)
+async def msg_fsub_add(message: Message, state: FSMContext, bot: Bot):
+    user_id = message.from_user.id
+    if not _is_admin(user_id):
+        await state.clear()
+        return
+
+    parts = (message.text or "").strip().split()
+    if len(parts) != 3:
+        err = (
+            "<b>›› ✕ ɪɴᴠᴀʟɪᴅ ꜰᴏʀᴍᴀᴛ</b>\n\n"
+            "<blockquote>▸ ᴜsᴇ : <code>-1001234567890 yes 0</code></blockquote>"
+        )
+        await send_anchor_menu(
+            bot, user_id, message.chat.id, err, _kb_fsub_cancel(), message.message_id
+        )
+        return
+
+    raw_cid, raw_req, raw_timer = parts
+    try:
+        cid = int(raw_cid)
+        if cid >= 0:
+            raise ValueError("Channel ID must be a negative integer.")
+    except ValueError:
+        err = (
+            "<b>›› ✕ ɪɴᴠᴀʟɪᴅ ᴄʜᴀɴɴᴇʟ ɪᴅ</b>\n\n"
+            "<blockquote>▸ ᴄʜᴀɴɴᴇʟ ɪᴅ ᴍᴜsᴛ ʙᴇ ᴀ ɴᴇɢᴀᴛɪᴠᴇ ɪɴᴛᴇɢᴇʀ (ᴇ.ɢ. <code>-100...</code>).</blockquote>"
+        )
+        await send_anchor_menu(
+            bot, user_id, message.chat.id, err, _kb_fsub_cancel(), message.message_id
+        )
+        return
+
+    if cid in db.get_fsub_channels():
+        err = (
+            "<b>›› ✕ ᴀʟʀᴇᴀᴅʏ ᴇxɪsᴛs</b>\n\n"
+            "<blockquote>▸ ʀᴇᴍᴏᴠᴇ ᴛʜɪs ᴄʜᴀɴɴᴇʟ ꜰɪʀsᴛ ᴛᴏ ᴄʜᴀɴɢᴇ ɪᴛs ᴄᴏɴꜰɪɢ.</blockquote>"
+        )
+        await send_anchor_menu(
+            bot, user_id, message.chat.id, err, _kb_fsub_cancel(), message.message_id
+        )
+        return
+
+    req_lower = raw_req.lower()
+    if req_lower in ("yes", "true", "on", "1"):
+        is_request = True
+    elif req_lower in ("no", "false", "off", "0"):
+        is_request = False
+    else:
+        err = (
+            "<b>›› ✕ ɪɴᴠᴀʟɪᴅ ʀᴇǫᴜᴇsᴛ ᴠᴀʟᴜᴇ</b>\n\n"
+            "<blockquote>▸ ᴜsᴇ <code>yes</code> ᴏʀ <code>no</code>.</blockquote>"
+        )
+        await send_anchor_menu(
+            bot, user_id, message.chat.id, err, _kb_fsub_cancel(), message.message_id
+        )
+        return
+
+    if not raw_timer.isdigit():
+        err = (
+            "<b>›› ✕ ɪɴᴠᴀʟɪᴅ ᴛɪᴍᴇʀ</b>\n\n"
+            "<blockquote>▸ ᴛɪᴍᴇʀ ᴍᴜsᴛ ʙᴇ <code>0</code> ᴏʀ ᴀ ᴘᴏsɪᴛɪᴠᴇ ɪɴᴛᴇɢᴇʀ.</blockquote>"
+        )
+        await send_anchor_menu(
+            bot, user_id, message.chat.id, err, _kb_fsub_cancel(), message.message_id
+        )
+        return
+    timer = int(raw_timer)
+
+    ok, reason = await is_bot_channel_admin(bot, cid)
+    if not ok:
+        err = f"<b>›› ✕ ᴘᴇʀᴍɪssɪᴏɴ ᴇʀʀᴏʀ</b>\n\n<blockquote>▸ {reason}</blockquote>"
+        await send_anchor_menu(
+            bot, user_id, message.chat.id, err, _kb_fsub_cancel(), message.message_id
+        )
+        return
+
+    try:
+        chat = await bot.get_chat(cid)
+        title = (chat.title or "Channel").strip()
+        if timer > 0:
+            link = None
+        else:
+            inv = await bot.create_chat_invite_link(
+                chat_id=cid, creates_join_request=is_request
+            )
+            link = inv.invite_link
+    except Exception as e:
+        err = (
+            "<b>›› ✕ ᴄʜᴀɴɴᴇʟ ᴇʀʀᴏʀ</b>\n\n"
+            f"<blockquote>▸ <code>{html.escape(str(e))}</code></blockquote>"
+        )
+        await send_anchor_menu(
+            bot, user_id, message.chat.id, err, _kb_fsub_cancel(), message.message_id
+        )
+        return
+
+    await db.add_fsub_channel(cid, [title, link, is_request, timer])
+    await state.clear()
+
+    await send_anchor_menu(
+        bot=bot,
+        user_id=user_id,
+        chat_id=message.chat.id,
+        text=_build_fsub_panel_text(),
+        reply_markup=_kb_fsub_admin(),
+        user_msg_id=message.message_id,
+    )
+
+
+@router.callback_query(F.data == "fsub:rm")
+async def cb_fsub_rm(callback: CallbackQuery, state: FSMContext, bot: Bot):
+    user_id = callback.from_user.id
+    if not _is_admin(user_id):
+        await callback.answer("✕ Unauthorized.", show_alert=True)
+        return
+
+    if not db.get_fsub_channels():
+        await callback.answer("✕ No channels configured.", show_alert=True)
+        return
+
+    await callback.answer()
+    await state.set_state(FSubStates.waiting_remove)
+    prompt = (
+        "<b>›› ✕ ʀᴇᴍᴏᴠᴇ ꜰsᴜʙ ᴄʜᴀɴɴᴇʟ</b>\n\n"
+        "<blockquote>▸ sᴇɴᴅ ᴛʜᴇ ɴᴇɢᴀᴛɪᴠᴇ ᴄʜᴀɴɴᴇʟ ɪᴅ ᴛᴏ ʀᴇᴍᴏᴠᴇ.</blockquote>"
+    )
+    await edit_or_anchor_menu(
+        bot=bot,
+        user_id=user_id,
+        chat_id=callback.message.chat.id,
+        text=prompt,
+        reply_markup=_kb_fsub_cancel(),
+        message_id=callback.message.message_id,
+    )
+
+
+@router.message(FSubStates.waiting_remove)
+async def msg_fsub_rm(message: Message, state: FSMContext, bot: Bot):
+    user_id = message.from_user.id
+    if not _is_admin(user_id):
+        await state.clear()
+        return
+
+    try:
+        cid = int((message.text or "").strip())
+    except ValueError:
+        err = (
+            "<b>›› ✕ ɪɴᴠᴀʟɪᴅ ᴄʜᴀɴɴᴇʟ ɪᴅ</b>\n\n"
+            "<blockquote>▸ sᴇɴᴅ ᴀ ᴠᴀʟɪᴅ ɴᴇɢᴀᴛɪᴠᴇ ɪɴᴛᴇɢᴇʀ ɪᴅ.</blockquote>"
+        )
+        await send_anchor_menu(
+            bot, user_id, message.chat.id, err, _kb_fsub_cancel(), message.message_id
+        )
+        return
+
+    removed = await db.remove_fsub_channel(cid)
+    if not removed:
+        err = (
+            "<b>›› ✕ ɴᴏᴛ ꜰᴏᴜɴᴅ</b>\n\n"
+            "<blockquote>▸ ᴛʜɪs ᴄʜᴀɴɴᴇʟ ɪᴅ ɪs ɴᴏᴛ ɪɴ ᴛʜᴇ ꜰsᴜʙ ʟɪsᴛ.</blockquote>"
+        )
+        await send_anchor_menu(
+            bot, user_id, message.chat.id, err, _kb_fsub_cancel(), message.message_id
+        )
+        return
+
+    await state.clear()
+    await send_anchor_menu(
+        bot=bot,
+        user_id=user_id,
+        chat_id=message.chat.id,
+        text=_build_fsub_panel_text(),
+        reply_markup=_kb_fsub_admin(),
+        user_msg_id=message.message_id,
+    )
