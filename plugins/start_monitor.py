@@ -1,0 +1,448 @@
+import html
+
+from aiogram import Bot, F, Router
+from aiogram.enums import ChatMemberStatus
+from aiogram.filters import CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import CallbackQuery, Message
+
+from config import (
+    FSUB_CHANNEL_ID,
+    FSUB_CHANNEL_URL,
+    FSUB_MONITOR_LIMIT,
+    LOGGER,
+    MESSAGES,
+    PING_INTERVAL_MINUTES,
+)
+from database import db
+from pinger import check_single_monitor, validate_public_url
+from ui_helper import (
+    edit_or_anchor_menu,
+    format_monitor_card,
+    kb_cancel,
+    kb_fsub_bonus,
+    kb_home,
+    kb_monitor_control,
+    kb_monitors_list,
+    send_anchor_menu,
+)
+
+log = LOGGER(__name__)
+router = Router(name="start_monitor")
+
+
+class AddMonitorStates(StatesGroup):
+    waiting_url = State()
+    waiting_name = State()
+
+
+# ============================================================
+# INTERNAL HELPERS
+# ============================================================
+def _build_home_text(user_id: int, first_name: str) -> str:
+    safe_name = html.escape(first_name or "there")
+    active = db.count_user_monitors(user_id)
+    limit = db.get_user_limit(user_id)
+    return MESSAGES["START"].format(
+        first=safe_name,
+        active=active,
+        limit=limit,
+        interval=PING_INTERVAL_MINUTES,
+    )
+
+
+async def _check_fsub_membership(bot: Bot, user_id: int) -> bool:
+    if not FSUB_CHANNEL_ID:
+        return False
+    try:
+        member = await bot.get_chat_member(chat_id=FSUB_CHANNEL_ID, user_id=user_id)
+        joined = member.status in (
+            ChatMemberStatus.MEMBER,
+            ChatMemberStatus.ADMINISTRATOR,
+            ChatMemberStatus.CREATOR,
+        )
+        await db.set_fsub_unlocked(user_id, joined)
+        return joined
+    except Exception as e:
+        log.warning(f"Force-Sub check failed for {user_id}: {e}")
+        return False
+
+
+# ============================================================
+# /start & HOME NAVIGATION
+# ============================================================
+@router.message(CommandStart())
+async def cmd_start(message: Message, state: FSMContext, bot: Bot):
+    user = message.from_user
+    if not user or user.is_bot:
+        return
+
+    user_id = user.id
+    await state.clear()
+
+    if await db.is_banned(user_id):
+        await message.answer(
+            "<b>✕ ʏᴏᴜ ʜᴀᴠᴇ ʙᴇᴇɴ ʙᴀɴɴᴇᴅ ꜰʀᴏᴍ ᴜsɪɴɢ ᴛʜɪs ʙᴏᴛ.</b>",
+            parse_mode="HTML",
+        )
+        return
+
+    await db.add_user(
+        user_id=user_id,
+        username=user.username,
+        first_name=user.first_name,
+    )
+    await db.mark_active(user_id)
+
+    text = _build_home_text(user_id, user.first_name or "there")
+    await send_anchor_menu(
+        bot=bot,
+        user_id=user_id,
+        chat_id=message.chat.id,
+        text=text,
+        reply_markup=kb_home(),
+        user_msg_id=message.message_id,
+    )
+
+
+@router.callback_query(F.data == "home")
+async def cb_home(callback: CallbackQuery, state: FSMContext, bot: Bot):
+    await callback.answer()
+    await state.clear()
+
+    user = callback.from_user
+    text = _build_home_text(user.id, user.first_name or "there")
+    await edit_or_anchor_menu(
+        bot=bot,
+        user_id=user.id,
+        chat_id=callback.message.chat.id,
+        text=text,
+        reply_markup=kb_home(),
+        message_id=callback.message.message_id,
+    )
+
+
+# ============================================================
+# 2-STEP ADD MONITOR FLOW + FORCE-SUB BONUS
+# ============================================================
+@router.callback_query(F.data == "add_monitor")
+async def cb_add_monitor(callback: CallbackQuery, state: FSMContext, bot: Bot):
+    user_id = callback.from_user.id
+    active = db.count_user_monitors(user_id)
+    limit = db.get_user_limit(user_id)
+
+    if active >= limit:
+        # Check if Force-Sub bonus is available to unlock more slots
+        if FSUB_CHANNEL_ID and limit < FSUB_MONITOR_LIMIT:
+            joined = await _check_fsub_membership(bot, user_id)
+            if joined:
+                limit = db.get_user_limit(user_id)
+            else:
+                await callback.answer()
+                text = MESSAGES["LIMIT_REACHED"].format(
+                    active=active,
+                    limit=limit,
+                    fsub_limit=FSUB_MONITOR_LIMIT,
+                )
+                await edit_or_anchor_menu(
+                    bot=bot,
+                    user_id=user_id,
+                    chat_id=callback.message.chat.id,
+                    text=text,
+                    reply_markup=kb_fsub_bonus(FSUB_CHANNEL_URL),
+                    message_id=callback.message.message_id,
+                )
+                return
+
+        if active >= limit:
+            await callback.answer(
+                f"✕ Limit reached ({active}/{limit}). Delete an old monitor first.",
+                show_alert=True,
+            )
+            return
+
+    await callback.answer()
+    await state.set_state(AddMonitorStates.waiting_url)
+    await edit_or_anchor_menu(
+        bot=bot,
+        user_id=user_id,
+        chat_id=callback.message.chat.id,
+        text=MESSAGES["ADD_URL_PROMPT"],
+        reply_markup=kb_cancel(),
+        message_id=callback.message.message_id,
+    )
+
+
+@router.callback_query(F.data == "verify_fsub")
+async def cb_verify_fsub(callback: CallbackQuery, state: FSMContext, bot: Bot):
+    user_id = callback.from_user.id
+    joined = await _check_fsub_membership(bot, user_id)
+
+    if not joined:
+        await callback.answer("✕ Please join the channel first.", show_alert=True)
+        return
+
+    await callback.answer("✓ Bonus unlocked!")
+    await state.set_state(AddMonitorStates.waiting_url)
+    await edit_or_anchor_menu(
+        bot=bot,
+        user_id=user_id,
+        chat_id=callback.message.chat.id,
+        text=MESSAGES["ADD_URL_PROMPT"],
+        reply_markup=kb_cancel(),
+        message_id=callback.message.message_id,
+    )
+
+
+@router.message(AddMonitorStates.waiting_url)
+async def msg_receive_url(message: Message, state: FSMContext, bot: Bot):
+    user_id = message.from_user.id
+    raw_text = (message.text or "").strip()
+
+    is_valid, result = await validate_public_url(raw_text)
+    if not is_valid:
+        err_text = (
+            f"<b>›› ✕ ɪɴᴠᴀʟɪᴅ ᴜʀʟ</b>\n\n"
+            f"<blockquote>▸ {result}</blockquote>\n"
+            f"› ᴘᴀsᴛᴇ ᴀ ᴠᴀʟɪᴅ ᴘᴜʙʟɪᴄ <code>http://</code> ᴏʀ <code>https://</code> ᴜʀʟ."
+        )
+        await send_anchor_menu(
+            bot=bot,
+            user_id=user_id,
+            chat_id=message.chat.id,
+            text=err_text,
+            reply_markup=kb_cancel(),
+            user_msg_id=message.message_id,
+        )
+        return
+
+    if db.has_duplicate_url(user_id, result):
+        dup_text = (
+            "<b>›› ✕ ᴅᴜᴘʟɪᴄᴀᴛᴇ ᴜʀʟ</b>\n\n"
+            "<blockquote>▸ ᴛʜɪs ᴜʀʟ ɪs ᴀʟʀᴇᴀᴅʏ ɪɴ ʏᴏᴜʀ ᴍᴏɴɪᴛᴏʀs.</blockquote>\n"
+            "› ᴘᴀsᴛᴇ ᴀ ᴅɪꜰꜰᴇʀᴇɴᴛ ᴜʀʟ ᴏʀ ᴛᴀᴘ ᴄᴀɴᴄᴇʟ."
+        )
+        await send_anchor_menu(
+            bot=bot,
+            user_id=user_id,
+            chat_id=message.chat.id,
+            text=dup_text,
+            reply_markup=kb_cancel(),
+            user_msg_id=message.message_id,
+        )
+        return
+
+    await state.update_data(url=result)
+    await state.set_state(AddMonitorStates.waiting_name)
+
+    prompt = MESSAGES["ADD_NAME_PROMPT"].format(url=html.escape(result))
+    await send_anchor_menu(
+        bot=bot,
+        user_id=user_id,
+        chat_id=message.chat.id,
+        text=prompt,
+        reply_markup=kb_cancel(),
+        user_msg_id=message.message_id,
+    )
+
+
+@router.message(AddMonitorStates.waiting_name)
+async def msg_receive_name(message: Message, state: FSMContext, bot: Bot):
+    user_id = message.from_user.id
+    name = (message.text or "").strip()
+
+    if not name or len(name) > 32:
+        err_text = (
+            "<b>›› ✕ ɪɴᴠᴀʟɪᴅ ɴᴀᴍᴇ</b>\n\n"
+            "<blockquote>▸ ɴᴀᴍᴇ ᴍᴜsᴛ ʙᴇ 1–32 ᴄʜᴀʀᴀᴄᴛᴇʀs ʟᴏɴɢ.</blockquote>\n"
+            "› sᴇɴᴅ ᴀ sʜᴏʀᴛ ᴘʀᴏᴊᴇᴄᴛ ɴᴀᴍᴇ."
+        )
+        await send_anchor_menu(
+            bot=bot,
+            user_id=user_id,
+            chat_id=message.chat.id,
+            text=err_text,
+            reply_markup=kb_cancel(),
+            user_msg_id=message.message_id,
+        )
+        return
+
+    data = await state.get_data()
+    url = data.get("url")
+    await state.clear()
+
+    if not url:
+        text = _build_home_text(user_id, message.from_user.first_name or "there")
+        await send_anchor_menu(
+            bot=bot,
+            user_id=user_id,
+            chat_id=message.chat.id,
+            text=text,
+            reply_markup=kb_home(),
+            user_msg_id=message.message_id,
+        )
+        return
+
+    # Final race-condition guard (blocks multi-device slot limit bypass)
+    active = db.count_user_monitors(user_id)
+    limit = db.get_user_limit(user_id)
+    if active >= limit:
+        limit_text = (
+            "<b>›› ✕ ᴍᴏɴɪᴛᴏʀ ʟɪᴍɪᴛ ʀᴇᴀᴄʜᴇᴅ</b>\n\n"
+            f"<blockquote>▸ ᴄᴜʀʀᴇɴᴛ ʟɪᴍɪᴛ : <code>{active} / {limit}</code></blockquote>\n"
+            "› ᴅᴇʟᴇᴛᴇ ᴀɴ ᴏʟᴅ ᴍᴏɴɪᴛᴏʀ ᴛᴏ ᴀᴅᴅ ᴀ ɴᴇᴡ ᴏɴᴇ."
+        )
+        await send_anchor_menu(
+            bot=bot,
+            user_id=user_id,
+            chat_id=message.chat.id,
+            text=limit_text,
+            reply_markup=kb_home(),
+            user_msg_id=message.message_id,
+        )
+        return
+
+    mon = await db.add_monitor(user_id=user_id, name=name, url=url)
+    # Run an immediate initial ping so the card displays live status & latency
+    await check_single_monitor(bot, mon, send_alerts=False)
+    updated_mon = db.get_monitor(mon["_id"]) or mon
+
+    await send_anchor_menu(
+        bot=bot,
+        user_id=user_id,
+        chat_id=message.chat.id,
+        text=format_monitor_card(updated_mon),
+        reply_markup=kb_monitor_control(updated_mon["_id"], updated_mon["is_active"]),
+        user_msg_id=message.message_id,
+    )
+
+
+# ============================================================
+# MY MONITORS & CONTROL PANEL
+# ============================================================
+async def _render_monitors_list(bot: Bot, user_id: int, chat_id: int, message_id: int):
+    monitors = db.get_user_monitors(user_id)
+    limit = db.get_user_limit(user_id)
+
+    if not monitors:
+        text = (
+            "<b>›› ◈ ᴍʏ ᴍᴏɴɪᴛᴏʀs</b>\n\n"
+            "<blockquote>▸ ɴᴏ ᴍᴏɴɪᴛᴏʀs ᴀᴅᴅᴇᴅ ʏᴇᴛ.</blockquote>\n"
+            "› ᴛᴀᴘ <b>＋ ᴀᴅᴅ ᴍᴏɴɪᴛᴏʀ</b> ᴛᴏ sᴛᴀʀᴛ 24/7 ᴘɪɴɢɪɴɢ."
+        )
+    else:
+        text = (
+            f"<b>›› ◈ ᴍʏ ᴍᴏɴɪᴛᴏʀs ({len(monitors)} / {limit})</b>\n\n"
+            f"<blockquote>"
+            f"▸ <code>✓</code> ᴏɴʟɪɴᴇ  |  <code>✦</code> ᴅᴏᴡɴ  |  <code>✕</code> ᴘᴀᴜsᴇᴅ\n"
+            f"› sᴇʟᴇᴄᴛ ᴀ ᴍᴏɴɪᴛᴏʀ ᴛᴏ ᴍᴀɴᴀɢᴇ ᴏʀ ᴘɪɴɢ ɴᴏᴡ."
+            f"</blockquote>"
+        )
+
+    await edit_or_anchor_menu(
+        bot=bot,
+        user_id=user_id,
+        chat_id=chat_id,
+        text=text,
+        reply_markup=kb_monitors_list(monitors),
+        message_id=message_id,
+    )
+
+
+@router.callback_query(F.data == "my_monitors")
+async def cb_my_monitors(callback: CallbackQuery, state: FSMContext, bot: Bot):
+    await callback.answer()
+    await state.clear()
+    await _render_monitors_list(
+        bot=bot,
+        user_id=callback.from_user.id,
+        chat_id=callback.message.chat.id,
+        message_id=callback.message.message_id,
+    )
+
+
+@router.callback_query(F.data.startswith("mon:"))
+async def cb_view_monitor(callback: CallbackQuery, state: FSMContext, bot: Bot):
+    await callback.answer()
+    await state.clear()
+
+    mon_id = callback.data.split(":", 1)[1]
+    mon = db.get_monitor(mon_id)
+    if not mon or mon["user_id"] != callback.from_user.id:
+        await _render_monitors_list(
+            bot, callback.from_user.id, callback.message.chat.id, callback.message.message_id
+        )
+        return
+
+    await edit_or_anchor_menu(
+        bot=bot,
+        user_id=callback.from_user.id,
+        chat_id=callback.message.chat.id,
+        text=format_monitor_card(mon),
+        reply_markup=kb_monitor_control(mon["_id"], mon["is_active"]),
+        message_id=callback.message.message_id,
+    )
+
+
+@router.callback_query(F.data.startswith("toggle:"))
+async def cb_toggle_monitor(callback: CallbackQuery, bot: Bot):
+    mon_id = callback.data.split(":", 1)[1]
+    mon = await db.toggle_monitor(mon_id, callback.from_user.id)
+
+    if not mon:
+        await callback.answer("✕ Monitor not found.", show_alert=True)
+        return
+
+    toast = "✓ Pinging resumed." if mon["is_active"] else "✕ Monitor paused."
+    await callback.answer(toast)
+
+    await edit_or_anchor_menu(
+        bot=bot,
+        user_id=callback.from_user.id,
+        chat_id=callback.message.chat.id,
+        text=format_monitor_card(mon),
+        reply_markup=kb_monitor_control(mon["_id"], mon["is_active"]),
+        message_id=callback.message.message_id,
+    )
+
+
+@router.callback_query(F.data.startswith("ping:"))
+async def cb_ping_now(callback: CallbackQuery, bot: Bot):
+    mon_id = callback.data.split(":", 1)[1]
+    mon = db.get_monitor(mon_id)
+
+    if not mon or mon["user_id"] != callback.from_user.id:
+        await callback.answer("✕ Monitor not found.", show_alert=True)
+        return
+
+    await callback.answer("↻ Pinging...")
+    await check_single_monitor(bot, mon, send_alerts=False)
+    updated_mon = db.get_monitor(mon_id) or mon
+
+    await edit_or_anchor_menu(
+        bot=bot,
+        user_id=callback.from_user.id,
+        chat_id=callback.message.chat.id,
+        text=format_monitor_card(updated_mon),
+        reply_markup=kb_monitor_control(updated_mon["_id"], updated_mon["is_active"]),
+        message_id=callback.message.message_id,
+    )
+
+
+@router.callback_query(F.data.startswith("del:"))
+async def cb_delete_monitor(callback: CallbackQuery, bot: Bot):
+    mon_id = callback.data.split(":", 1)[1]
+    deleted = await db.delete_monitor(mon_id, callback.from_user.id)
+
+    if deleted:
+        await callback.answer("✕ Monitor deleted.")
+    else:
+        await callback.answer("✕ Monitor not found.", show_alert=True)
+
+    await _render_monitors_list(
+        bot=bot,
+        user_id=callback.from_user.id,
+        chat_id=callback.message.chat.id,
+        message_id=callback.message.message_id,
+    )
