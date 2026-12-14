@@ -34,6 +34,7 @@ def _kb_admin_panel() -> InlineKeyboardMarkup:
                 styled_btn("◈ ʙʀᴏᴀᴅᴄᴀsᴛ", callback_data="admin:broadcast", style="primary"),
             ],
             [
+                styled_btn("✦ ꜰᴏʀᴄᴇ-sᴜʙ", callback_data="fsub:panel", style="primary"),
                 styled_btn("◂ ʜᴏᴍᴇ", callback_data="home"),
             ],
         ]
@@ -51,6 +52,7 @@ def _kb_admin_cancel() -> InlineKeyboardMarkup:
 async def _build_admin_stats_text() -> str:
     users = await db.get_user_counts()
     mons = db.get_monitor_stats()
+    fsub_count = len(db.get_fsub_channels())
 
     return (
         "<b>›› ◈ ᴏᴡɴᴇʀ ᴘᴀɴᴇʟ</b>\n\n"
@@ -63,7 +65,8 @@ async def _build_admin_stats_text() -> str:
         f"◈ ᴛᴏᴛᴀʟ : <code>{mons['total']}</code>\n"
         f"✓ ᴀᴄᴛɪᴠᴇ : <code>{mons['active']}</code>\n"
         f"✦ ᴅᴏᴡɴ : <code>{mons['down']}</code>\n"
-        f"✕ ᴘᴀᴜsᴇᴅ : <code>{mons['paused']}</code>"
+        f"✕ ᴘᴀᴜsᴇᴅ : <code>{mons['paused']}</code>\n\n"
+        f"<b>▸ ꜰᴏʀᴄᴇ-sᴜʙ :</b> <code>{fsub_count} ᴄʜᴀɴɴᴇʟ(s)</code>"
         "</blockquote>"
     )
 
