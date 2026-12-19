@@ -253,7 +253,47 @@ async def cmd_setcmds(message: Message, bot: Bot):
     )
 
 
-@router.message(Command("users", "stats"))
+@router.message(Command("users"))
+async def cmd_users(message: Message, bot: Bot):
+    user = message.from_user
+    if not user or not db.is_admin(user.id):
+        return
+
+    users = await db.get_user_counts()
+    admins = db.get_admins()
+    admin_lines = "\n".join(
+        f"• {aid}" + (" (ᴏᴡɴᴇʀ)" if aid == OWNER_ID else "")
+        for aid in admins
+    )
+
+    caption = (
+        "<b>✦ ʙᴏᴛ ᴜsᴇʀs &amp; ᴀᴅᴍɪɴs</b>\n\n"
+        "<blockquote>"
+        f"▸ ᴛᴏᴛᴀʟ ᴀᴄᴛɪᴠᴇ ᴜsᴇʀs : {users['active']}\n"
+        f"▸ ʙʟᴏᴄᴋᴇᴅ / ᴅᴇʟᴇᴛᴇᴅ : {users['inactive']}\n"
+        f"▸ ᴛᴏᴛᴀʟ ᴀᴅᴍɪɴs : {len(admins)}\n"
+        "▸ ᴀᴄᴄᴇss ᴍᴏᴅᴇ : ᴘᴜʙʟɪᴄ"
+        "</blockquote>\n\n"
+        "<b>◈ ᴀᴜᴛʜᴏʀɪᴢᴇᴅ ᴀᴅᴍɪɴ ɪᴅs</b>\n"
+        f"<blockquote>{admin_lines}</blockquote>"
+    )
+    kb = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [styled_btn("◂ ʙᴀᴄᴋ ᴛᴏ ʜᴏᴍᴇ", callback_data="home", style="danger")]
+        ]
+    )
+    await send_anchor_menu(
+        bot=bot,
+        user_id=user.id,
+        chat_id=message.chat.id,
+        text=caption,
+        reply_markup=kb,
+        user_msg_id=message.message_id,
+        photo=db.pick_random_photo("START"),
+    )
+
+
+@router.message(Command("stats"))
 async def cmd_stats(message: Message):
     user = message.from_user
     if not user or not db.is_admin(user.id):
@@ -381,11 +421,13 @@ async def cmd_broadcast(message: Message, bot: Bot):
         await asyncio.sleep(0.05)
 
     report = (
-        "<blockquote>✓ ʙʀᴏᴀᴅᴄᴀsᴛ ᴄᴏᴍᴘʟᴇᴛᴇ</blockquote>\n\n"
-        f"◈ ᴛᴏᴛᴀʟ ᴜsᴇʀs : <code>{len(target_users)}</code>\n"
-        f"✓ sᴇɴᴛ : <code>{sent_count}</code>\n"
-        f"✕ ʙʟᴏᴄᴋᴇᴅ : <code>{blocked_count}</code>\n"
-        f"✦ ꜰᴀɪʟᴇᴅ : <code>{failed_count}</code>"
+        "<b>✦ ʙʀᴏᴀᴅᴄᴀsᴛ ᴄᴏᴍᴘʟᴇᴛᴇᴅ</b>\n\n"
+        "<blockquote>"
+        f"▸ ᴛᴏᴛᴀʟ ᴜsᴇʀs : {len(target_users)}\n"
+        f"▸ sᴜᴄᴄᴇssғᴜʟ : {sent_count}\n"
+        f"▸ ʙʟᴏᴄᴋᴇᴅ : {blocked_count}\n"
+        f"▸ ᴜɴsᴜᴄᴄᴇssғᴜʟ : {failed_count}"
+        "</blockquote>"
     )
     try:
         await status_msg.edit_text(report, parse_mode="HTML")
