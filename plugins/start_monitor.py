@@ -75,7 +75,7 @@ async def _sync_user_bg(user_id: int, username: Optional[str], first_name: Optio
 def _build_home_text(user_id: int, first_name: str) -> str:
     safe_name = html.escape(first_name or "there")
     active = db.count_user_monitors(user_id)
-    limit = db.get_user_limit(user_id)
+    limit = "∞" if db.is_admin(user_id) else db.get_user_limit(user_id)
     template = db.get_message("START") or DEFAULT_START_CAPTION
     return (
         template.replace("{first}", safe_name)
@@ -273,14 +273,15 @@ async def cb_add_monitor(callback: CallbackQuery, state: FSMContext, bot: Bot):
         )
         return
 
-    active = db.count_user_monitors(user_id)
-    limit = db.get_user_limit(user_id)
-    if active >= limit:
-        await callback.answer(
-            f"✕ Limit reached ({active}/{limit}). Delete an old monitor first.",
-            show_alert=True,
-        )
-        return
+    if not db.is_admin(user_id):
+        active = db.count_user_monitors(user_id)
+        limit = db.get_user_limit(user_id)
+        if active >= limit:
+            await callback.answer(
+                f"✕ Limit reached ({active}/{limit}). Delete an old monitor first.",
+                show_alert=True,
+            )
+            return
 
     await callback.answer()
     await state.set_state(AddMonitorStates.waiting_url)
@@ -421,24 +422,25 @@ async def msg_receive_name(message: Message, state: FSMContext, bot: Bot):
         return
 
     # Final race-condition guard (blocks multi-device slot limit bypass)
-    active = db.count_user_monitors(user_id)
-    limit = db.get_user_limit(user_id)
-    if active >= limit:
-        limit_text = (
-            "<b>›› ✕ ᴍᴏɴɪᴛᴏʀ ʟɪᴍɪᴛ ʀᴇᴀᴄʜᴇᴅ</b>\n\n"
-            f"<blockquote>▸ ᴄᴜʀʀᴇɴᴛ ʟɪᴍɪᴛ : <code>{active} / {limit}</code></blockquote>\n"
-            "› ᴅᴇʟᴇᴛᴇ ᴀɴ ᴏʟᴅ ᴍᴏɴɪᴛᴏʀ ᴛᴏ ᴀᴅᴅ ᴀ ɴᴇᴡ ᴏɴᴇ."
-        )
-        await send_anchor_menu(
-            bot=bot,
-            user_id=user_id,
-            chat_id=message.chat.id,
-            text=limit_text,
-            reply_markup=kb_home(is_admin=db.is_admin(user_id)),
-            user_msg_id=message.message_id,
-            photo=_start_photo(),
-        )
-        return
+    if not db.is_admin(user_id):
+        active = db.count_user_monitors(user_id)
+        limit = db.get_user_limit(user_id)
+        if active >= limit:
+            limit_text = (
+                "<b>›› ✕ ᴍᴏɴɪᴛᴏʀ ʟɪᴍɪᴛ ʀᴇᴀᴄʜᴇᴅ</b>\n\n"
+                f"<blockquote>▸ ᴄᴜʀʀᴇɴᴛ ʟɪᴍɪᴛ : <code>{active} / {limit}</code></blockquote>\n"
+                "› ᴅᴇʟᴇᴛᴇ ᴀɴ ᴏʟᴅ ᴍᴏɴɪᴛᴏʀ ᴛᴏ ᴀᴅᴅ ᴀ ɴᴇᴡ ᴏɴᴇ."
+            )
+            await send_anchor_menu(
+                bot=bot,
+                user_id=user_id,
+                chat_id=message.chat.id,
+                text=limit_text,
+                reply_markup=kb_home(is_admin=db.is_admin(user_id)),
+                user_msg_id=message.message_id,
+                photo=_start_photo(),
+            )
+            return
 
     mon = await db.add_monitor(user_id=user_id, name=name, url=url)
     await check_single_monitor(bot, mon, send_alerts=False)
@@ -460,7 +462,7 @@ async def msg_receive_name(message: Message, state: FSMContext, bot: Bot):
 # ============================================================
 async def _render_monitors_list(bot: Bot, user_id: int, chat_id: int, message_id: int):
     monitors = db.get_user_monitors(user_id)
-    limit = db.get_user_limit(user_id)
+    limit = "∞" if db.is_admin(user_id) else db.get_user_limit(user_id)
 
     if not monitors:
         text = (

@@ -412,6 +412,8 @@ class MongoDB:
         )
 
     def get_user_limit(self, user_id: int) -> int:
+        if self.is_admin(user_id):
+            return 999999
         user = self._users_cache.get(user_id)
         if user and user.get("fsub_unlocked", False):
             return FSUB_MONITOR_LIMIT
@@ -456,7 +458,16 @@ class MongoDB:
 
     def get_user_monitors(self, user_id: int) -> list[dict]:
         mons = [m for m in self._monitors_cache.values() if m["user_id"] == user_id]
-        return sorted(mons, key=lambda m: m.get("created_at") or datetime.min.replace(tzinfo=timezone.utc))
+
+        def _sort_key(mon: dict) -> datetime:
+            dt = mon.get("created_at")
+            if not isinstance(dt, datetime):
+                return datetime.min.replace(tzinfo=timezone.utc)
+            if dt.tzinfo is None:
+                return dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc)
+
+        return sorted(mons, key=_sort_key)
 
     def count_user_monitors(self, user_id: int) -> int:
         return sum(1 for m in self._monitors_cache.values() if m["user_id"] == user_id)
